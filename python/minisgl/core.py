@@ -10,6 +10,12 @@ if TYPE_CHECKING:
     from minisgl.attention import BaseAttnBackend, BaseAttnMetadata
     from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from minisgl.moe import BaseMoeBackend
+    from minisgl.smartcacher import (
+        SmartCacherRequestState,
+        SmartCacherRuntimeConfig,
+        SmartCacherTraceMap,
+    )
+    from minisgl.squeeze import SqueezeRequestState, TraceMap
 
 
 @dataclass
@@ -34,6 +40,8 @@ class Req:
     uid: int
     sampling_params: SamplingParams
     cache_handle: BaseCacheHandle
+    squeeze_state: SqueezeRequestState | None = None
+    smartcacher_state: SmartCacherRequestState | None = None
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu
@@ -79,6 +87,11 @@ class Batch:
     padded_reqs: List[Req] = field(init=False)
     # this field should be set by attention backend
     attn_metadata: BaseAttnMetadata = field(init=False)
+    squeeze_trace: TraceMap | None = None
+    smartcacher_trace: SmartCacherTraceMap | None = None
+    smartcacher_runtime: SmartCacherRuntimeConfig | None = None
+    smartcacher_hidden_history: List[torch.Tensor] = field(default_factory=list)
+    smartcacher_layer_positions: dict[int, List[torch.Tensor]] = field(default_factory=dict)
 
     @property
     def is_prefill(self) -> bool:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Literal
 
 import torch
 from minisgl.distributed import DistributedInfo
@@ -29,6 +29,33 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
+    squeeze_enable: bool = False
+    squeeze_policy: Literal["auto", "sliding_window", "sink_recent"] = "auto"
+    squeeze_importance_method: Literal["hidden_cosine"] = "hidden_cosine"
+    squeeze_cluster_count: int = 3
+    squeeze_init_budget_ratio: float = 1.0
+    squeeze_class3_budget_ratio: float = 1.0
+    squeeze_sink_size: int = 4
+    squeeze_budget_ref_tokens: int | None = None
+    smartcacher_enable: bool = False
+    smartcacher_budget_ratio: float = 0.5
+    smartcacher_min_budget_ratio: float = 0.3
+    smartcacher_max_budget_ratio: float = 1.0
+    smartcacher_window_size: int = 32
+    smartcacher_sink_size: int = 4
+    smartcacher_importance_method: Literal["qk_cosine"] = "qk_cosine"
+    smartcacher_importance_smoothing: float = 0.0
+    smartcacher_prefetch_enable: bool = False
+    smartcacher_history_layers: int = 1
+    smartcacher_fusion_method: Literal[
+        "weighted_sum", "attention_fusion", "concatenation", "simple_average"
+    ] = "weighted_sum"
+    smartcacher_base_alpha: float = 0.5
+    smartcacher_alpha_scale: float = 5.0
+    smartcacher_partial_weight_dir: str | None = None
+    smartcacher_skewing_matrix_path: str | None = None
+    smartcacher_partial_weight_ratio: float = 0.2
+    smartcacher_prefetch_missing_artifacts: Literal["error", "disable"] = "error"
 
     @cached_property
     def hf_config(self):

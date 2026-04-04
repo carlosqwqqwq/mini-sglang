@@ -101,8 +101,12 @@ class Engine:
             device=self.device,
             model=self.model,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=config.cuda_graph_bs,
-            cuda_graph_max_bs=config.cuda_graph_max_bs,
+            cuda_graph_bs=[]
+            if (config.squeeze_enable or config.smartcacher_enable)
+            else config.cuda_graph_bs,
+            cuda_graph_max_bs=0
+            if (config.squeeze_enable or config.smartcacher_enable)
+            else config.cuda_graph_max_bs,
             free_memory=init_free_memory,
             max_seq_len=aligned_max_seq_len,
             vocab_size=config.model_config.vocab_size,
@@ -219,14 +223,52 @@ def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
 
+    if config.squeeze_enable and config.smartcacher_enable:
+        raise ValueError("SqueezeAttention and SmartCacher cannot be enabled together.")
+
     if config.attention_backend == "auto":
-        backend = "trtllm" if is_sm100_supported() else ("fa,fi" if is_sm90_supported() else "fi")
+        if config.smartcacher_enable:
+            backend = "fa,fi" if is_sm90_supported() else "fi"
+        else:
+            backend = "trtllm" if is_sm100_supported() else ("fa,fi" if is_sm90_supported() else "fi")
         override("attention_backend", backend)
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
 
+    if config.squeeze_enable:
+        if config.page_size != 1:
+            raise ValueError("SqueezeAttention V1 requires page_size == 1.")
+        if config.squeeze_importance_method != "hidden_cosine":
+            raise ValueError(
+                f"Unsupported squeeze importance method: {config.squeeze_importance_method}"
+            )
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+        logger.info_rank0("SqueezeAttention is enabled; CUDA graph capture is disabled.")
+
+    if config.smartcacher_enable:
+        if config.page_size != 1:
+            raise ValueError("SmartCacher V1 requires page_size == 1.")
+        if config.smartcacher_importance_method != "qk_cosine":
+            raise ValueError(
+                "Unsupported smartcacher importance method: "
+                f"{config.smartcacher_importance_method}"
+            )
+        if "trtllm" in config.attention_backend:
+            raise ValueError("SmartCacher V1 does not support the TRTLLM attention backend.")
+        if config.smartcacher_prefetch_enable and config.tp_info.size > 1:
+            raise ValueError("SmartCacher prefetch V1 only supports tp_size == 1.")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+        logger.info_rank0("SmartCacher is enabled; CUDA graph capture is disabled.")
+
     if "trtllm" in config.attention_backend and config.page_size not in [16, 32, 64]:
-        override("page_size", 64)
-        logger.warning_rank0("Page size is overridden to 64 for TRTLLM backend")
+        if config.squeeze_enable:
+            logger.warning_rank0(
+                "Keeping page_size unchanged for TRTLLM backend because squeeze mode requires page_size == 1."
+            )
+        else:
+            override("page_size", 64)
+            logger.warning_rank0("Page size is overridden to 64 for TRTLLM backend")
 
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")

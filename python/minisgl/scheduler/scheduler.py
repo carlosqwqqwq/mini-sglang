@@ -13,13 +13,16 @@ from minisgl.message import (
     ExitMsg,
     UserMsg,
 )
+from minisgl.scheduler.prefill import ChunkedReq
+from minisgl.smartcacher import SmartCacherRuntimeConfig
+from minisgl.squeeze import SqueezeRuntimeConfig
 from minisgl.utils import init_logger, load_tokenizer
 
 from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
-from .prefill import ChunkedReq, PrefillManager
+from .prefill import PrefillManager
 from .table import TableManager
 
 if TYPE_CHECKING:
@@ -59,9 +62,47 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager = CacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
+        self.squeeze_config = SqueezeRuntimeConfig(
+            enable=config.squeeze_enable,
+            policy=config.squeeze_policy,
+            importance_method=config.squeeze_importance_method,
+            cluster_count=config.squeeze_cluster_count,
+            init_budget_ratio=config.squeeze_init_budget_ratio,
+            class3_budget_ratio=config.squeeze_class3_budget_ratio,
+            sink_size=config.squeeze_sink_size,
+            budget_ref_tokens=config.squeeze_budget_ref_tokens,
+            num_layers=config.model_config.num_layers,
+            model_type=config.model_config.model_type,
+        )
+        self.smartcacher_config = SmartCacherRuntimeConfig(
+            enable=config.smartcacher_enable,
+            budget_ratio=config.smartcacher_budget_ratio,
+            min_budget_ratio=config.smartcacher_min_budget_ratio,
+            max_budget_ratio=config.smartcacher_max_budget_ratio,
+            window_size=config.smartcacher_window_size,
+            sink_size=config.smartcacher_sink_size,
+            importance_method=config.smartcacher_importance_method,
+            importance_smoothing=config.smartcacher_importance_smoothing,
+            prefetch_enable=config.smartcacher_prefetch_enable,
+            history_layers=config.smartcacher_history_layers,
+            fusion_method=config.smartcacher_fusion_method,
+            base_alpha=config.smartcacher_base_alpha,
+            alpha_scale=config.smartcacher_alpha_scale,
+            partial_weight_dir=config.smartcacher_partial_weight_dir,
+            skewing_matrix_path=config.smartcacher_skewing_matrix_path,
+            partial_weight_ratio=config.smartcacher_partial_weight_ratio,
+            prefetch_missing_artifacts=config.smartcacher_prefetch_missing_artifacts,
+            num_layers=config.model_config.num_layers,
+            model_type=config.model_config.model_type,
+        )
+        self.smartcacher_config.finalize_runtime()
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
-            self.cache_manager, self.table_manager, self.decode_manager
+            self.cache_manager,
+            self.table_manager,
+            self.decode_manager,
+            self.squeeze_config,
+            self.smartcacher_config,
         )
 
         # some alias for easy access
@@ -208,6 +249,9 @@ class Scheduler(SchedulerIOMixin):
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
+        batch.smartcacher_runtime = self.smartcacher_config
+        batch.smartcacher_hidden_history = []
+        batch.smartcacher_layer_positions = {}
         self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
@@ -228,9 +272,30 @@ class Scheduler(SchedulerIOMixin):
         batch, sample_args, input_mapping, output_mapping = forward_input
         batch.input_ids = self.token_pool[input_mapping]
         forward_output = self.engine.forward_batch(batch, sample_args)
+        self._finalize_prefill_batch(batch)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
+
+    def _finalize_prefill_batch(self, batch: Batch) -> None:
+        if not batch.is_prefill:
+            return
+        trace = batch.squeeze_trace or {}
+        smartcacher_trace = batch.smartcacher_trace or {}
+        for req in batch.reqs:
+            state = req.squeeze_state
+            if state is None:
+                pass
+            else:
+                state.merge_trace(trace.get(req.uid))
+                if not isinstance(req, ChunkedReq):
+                    state.finalize()
+            smart_state = req.smartcacher_state
+            if smart_state is None:
+                continue
+            smart_state.merge_trace(smartcacher_trace.get(req.uid))
+            if not isinstance(req, ChunkedReq):
+                smart_state.finalize()
 
 
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:

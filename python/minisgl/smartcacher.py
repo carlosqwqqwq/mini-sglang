@@ -1,0 +1,604 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from math import sqrt
+from pathlib import Path
+from typing import TYPE_CHECKING, Dict, List, Literal, Sequence, Tuple
+
+import torch
+
+from minisgl.utils import init_logger
+
+if TYPE_CHECKING:
+    from minisgl.core import Batch, Req
+
+
+logger = init_logger(__name__)
+
+SmartCacherImportanceMethod = Literal["qk_cosine"]
+SmartCacherFusionMethod = Literal[
+    "weighted_sum",
+    "attention_fusion",
+    "concatenation",
+    "simple_average",
+]
+SmartCacherStatus = Literal["profiling", "ready", "disabled"]
+SmartCacherTraceMap = Dict[int, Dict[int, Tuple[float, int]]]
+
+
+@dataclass
+class SmartCacherRuntimeConfig:
+    enable: bool = False
+    budget_ratio: float = 0.5
+    min_budget_ratio: float = 0.3
+    max_budget_ratio: float = 1.0
+    window_size: int = 32
+    sink_size: int = 4
+    importance_method: SmartCacherImportanceMethod = "qk_cosine"
+    importance_smoothing: float = 0.0
+    prefetch_enable: bool = False
+    history_layers: int = 1
+    fusion_method: SmartCacherFusionMethod = "weighted_sum"
+    base_alpha: float = 0.5
+    alpha_scale: float = 5.0
+    partial_weight_dir: str | None = None
+    skewing_matrix_path: str | None = None
+    partial_weight_ratio: float = 0.2
+    prefetch_missing_artifacts: Literal["error", "disable"] = "error"
+    num_layers: int = 0
+    model_type: str = "llama"
+    effective_prefetch_enable: bool = field(default=False, init=False)
+    _partial_weight_cache: Dict[int, torch.Tensor] = field(default_factory=dict, init=False, repr=False)
+    _skewing_source: object | None = field(default=None, init=False, repr=False)
+
+    def finalize_runtime(self) -> None:
+        self.effective_prefetch_enable = self.enable and self.prefetch_enable
+        if not self.effective_prefetch_enable:
+            return
+
+        missing: List[str] = []
+        if self.partial_weight_dir is None:
+            missing.append("smartcacher_partial_weight_dir")
+        else:
+            weight_dir = Path(self.partial_weight_dir)
+            if not weight_dir.is_dir():
+                missing.append(f"partial weight dir not found: {weight_dir}")
+            else:
+                for layer_id in range(self.num_layers):
+                    if not self._weight_path(layer_id).is_file():
+                        missing.append(str(self._weight_path(layer_id)))
+
+        if self.skewing_matrix_path is not None and not Path(self.skewing_matrix_path).is_file():
+            missing.append(f"skewing matrix not found: {self.skewing_matrix_path}")
+
+        if missing:
+            msg = (
+                "SmartCacher prefetch artifacts are incomplete: "
+                + ", ".join(missing[:4])
+                + (" ..." if len(missing) > 4 else "")
+            )
+            if self.prefetch_missing_artifacts == "error":
+                raise ValueError(msg)
+            self.effective_prefetch_enable = False
+            logger.warning("%s. Prefetch is disabled and static SmartCacher stays enabled.", msg)
+
+    def _weight_path(self, layer_id: int) -> Path:
+        assert self.partial_weight_dir is not None
+        return Path(self.partial_weight_dir) / f"partial_weight_q_{layer_id}.pt"
+
+    def get_partial_weight(
+        self,
+        layer_id: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        if not self.effective_prefetch_enable or self.partial_weight_dir is None:
+            return None
+        tensor = self._partial_weight_cache.get(layer_id)
+        if tensor is None:
+            tensor = torch.load(self._weight_path(layer_id), map_location="cpu")
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"Unexpected partial weight type at layer {layer_id}: {type(tensor)}")
+            self._partial_weight_cache[layer_id] = tensor
+        return tensor.to(device=device, dtype=dtype)
+
+    def get_skewing_matrix(
+        self,
+        layer_id: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        if not self.effective_prefetch_enable or self.skewing_matrix_path is None:
+            return None
+        if self._skewing_source is None:
+            self._skewing_source = torch.load(self.skewing_matrix_path, map_location="cpu")
+
+        source = self._skewing_source
+        tensor: torch.Tensor | None
+        if isinstance(source, torch.Tensor):
+            tensor = source[layer_id] if source.dim() >= 3 else source
+        elif isinstance(source, (list, tuple)):
+            tensor = source[layer_id]
+        elif isinstance(source, dict):
+            tensor = source.get(layer_id)
+            if tensor is None:
+                tensor = source.get(str(layer_id))
+        else:
+            raise TypeError(f"Unexpected skewing matrix type: {type(source)}")
+        if tensor is None:
+            return None
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"Unexpected skewing matrix entry type: {type(tensor)}")
+        return tensor.to(device=device, dtype=dtype)
+
+
+@dataclass
+class SmartCacherRequestState:
+    enabled: bool
+    status: SmartCacherStatus
+    importance_method: SmartCacherImportanceMethod
+    budget_ratio: float
+    min_budget_ratio: float
+    max_budget_ratio: float
+    window_size: int
+    sink_size: int
+    importance_smoothing: float
+    prefetch_enable: bool
+    history_layers: int
+    fusion_method: SmartCacherFusionMethod
+    base_alpha: float
+    alpha_scale: float
+    prompt_len: int
+    num_layers: int
+    qk_cosine_sums: List[float]
+    token_counts: List[int]
+    layer_budget_tokens: List[int] | None = None
+    normalized_similarity: List[float] | None = None
+    alpha_values: List[float] | None = None
+
+    @classmethod
+    def create(
+        cls, config: SmartCacherRuntimeConfig, prompt_len: int
+    ) -> SmartCacherRequestState:
+        enabled = bool(config.enable)
+        return cls(
+            enabled=enabled,
+            status="profiling" if enabled else "disabled",
+            importance_method=config.importance_method,
+            budget_ratio=config.budget_ratio,
+            min_budget_ratio=config.min_budget_ratio,
+            max_budget_ratio=config.max_budget_ratio,
+            window_size=config.window_size,
+            sink_size=config.sink_size,
+            importance_smoothing=config.importance_smoothing,
+            prefetch_enable=config.effective_prefetch_enable,
+            history_layers=config.history_layers,
+            fusion_method=config.fusion_method,
+            base_alpha=config.base_alpha,
+            alpha_scale=config.alpha_scale,
+            prompt_len=prompt_len,
+            num_layers=config.num_layers,
+            qk_cosine_sums=[0.0 for _ in range(config.num_layers)],
+            token_counts=[0 for _ in range(config.num_layers)],
+        )
+
+    def merge_trace(self, trace: Dict[int, Tuple[float, int]] | None) -> None:
+        if not self.enabled or self.status != "profiling" or not trace:
+            return
+        for layer_id, (score_sum, token_count) in trace.items():
+            self.qk_cosine_sums[layer_id] += score_sum
+            self.token_counts[layer_id] += token_count
+
+    def finalize(self) -> None:
+        if not self.enabled or self.status != "profiling":
+            return
+        if self.importance_method != "qk_cosine":
+            raise ValueError(
+                f"Unsupported smartcacher importance method: {self.importance_method}"
+            )
+
+        means = [
+            (self.qk_cosine_sums[i] / self.token_counts[i]) if self.token_counts[i] > 0 else 0.0
+            for i in range(self.num_layers)
+        ]
+        normalized = _minmax_normalize(means)
+        retention_pref = [1.0 - value for value in normalized]
+        if self.importance_smoothing > 0:
+            retention = [
+                (1.0 - self.importance_smoothing) * value + self.importance_smoothing * 0.5
+                for value in retention_pref
+            ]
+        else:
+            retention = retention_pref
+        raw_ratios = [
+            self.min_budget_ratio + value * (self.max_budget_ratio - self.min_budget_ratio)
+            for value in retention
+        ]
+        projected = _project_mean_with_bounds(
+            raw_ratios,
+            target_mean=self.budget_ratio,
+            lower=self.min_budget_ratio,
+            upper=self.max_budget_ratio,
+        )
+        min_window = _resolve_min_budget(self.prompt_len, self.sink_size, self.window_size)
+        self.layer_budget_tokens = [
+            min(
+                self.prompt_len,
+                max(min_window, int(round(ratio * self.prompt_len))),
+            )
+            for ratio in projected
+        ]
+        self.normalized_similarity = normalized
+        self.alpha_values = [
+            self.base_alpha + value * self.alpha_scale for value in normalized
+        ]
+        self.status = "ready"
+
+    def select_static_positions(self, layer_id: int, seq_len: int, device: torch.device) -> torch.Tensor:
+        if (
+            not self.enabled
+            or self.status != "ready"
+            or self.layer_budget_tokens is None
+            or not (0 <= layer_id < len(self.layer_budget_tokens))
+        ):
+            return torch.arange(seq_len, device=device, dtype=torch.long)
+        return select_static_positions(
+            budget_tokens=self.layer_budget_tokens[layer_id],
+            seq_len=seq_len,
+            sink_size=self.sink_size,
+            window_size=self.window_size,
+            device=device,
+        )
+
+    def always_keep_positions(self, seq_len: int, device: torch.device) -> torch.Tensor:
+        return select_always_keep_positions(
+            seq_len=seq_len,
+            sink_size=self.sink_size,
+            window_size=self.window_size,
+            device=device,
+        )
+
+    def alpha_for_layer(self, layer_id: int) -> float:
+        if self.alpha_values is None or not (0 <= layer_id < len(self.alpha_values)):
+            return self.base_alpha
+        return self.alpha_values[layer_id]
+
+    def budget_for_layer(self, layer_id: int) -> int | None:
+        if self.layer_budget_tokens is None or not (0 <= layer_id < len(self.layer_budget_tokens)):
+            return None
+        return self.layer_budget_tokens[layer_id]
+
+
+def collect_qk_cosine(
+    batch: Batch, layer_id: int, q_before_rope: torch.Tensor, k_before_rope: torch.Tensor
+) -> None:
+    if not batch.is_prefill:
+        return
+
+    trace: SmartCacherTraceMap = batch.smartcacher_trace or {}
+    q_flat, k_flat = _flatten_pair(q_before_rope, k_before_rope)
+    offset = 0
+    for req in batch.reqs:
+        next_offset = offset + req.extend_len
+        state = req.smartcacher_state
+        if state is not None and state.enabled and state.status == "profiling" and req.extend_len > 0:
+            cosine = torch.nn.functional.cosine_similarity(
+                q_flat[offset:next_offset],
+                k_flat[offset:next_offset],
+                dim=-1,
+            )
+            req_trace = trace.setdefault(req.uid, {})
+            prev_sum, prev_count = req_trace.get(layer_id, (0.0, 0))
+            req_trace[layer_id] = (
+                prev_sum + float(cosine.sum().item()),
+                prev_count + int(cosine.numel()),
+            )
+        offset = next_offset
+
+    batch.smartcacher_trace = trace
+
+
+def prepare_smartcacher_layer(batch: Batch, layer_id: int) -> None:
+    runtime = batch.smartcacher_runtime
+    if (
+        runtime is None
+        or not runtime.enable
+        or not runtime.effective_prefetch_enable
+        or not batch.is_decode
+    ):
+        return
+    if layer_id in batch.smartcacher_layer_positions:
+        return
+
+    history = batch.smartcacher_hidden_history
+    if not history:
+        return
+
+    from minisgl.core import get_global_ctx
+
+    ctx = get_global_ctx()
+    device = ctx.kv_cache.device
+    flat_k_cache = ctx.kv_cache.k_cache(layer_id).view(-1, ctx.kv_cache.k_cache(layer_id).shape[2], ctx.kv_cache.k_cache(layer_id).shape[3])
+    full_page_table = ctx.page_table
+    positions: List[torch.Tensor] = []
+    offset = 0
+    for req in batch.padded_reqs:
+        next_offset = offset + req.extend_len
+        state = req.smartcacher_state
+        if (
+            state is None
+            or not state.enabled
+            or state.status != "ready"
+            or req.extend_len <= 0
+        ):
+            positions.append(torch.arange(req.device_len, device=device, dtype=torch.long))
+            offset = next_offset
+            continue
+
+        history_slices = [hidden[offset:next_offset] for hidden in history if hidden is not None]
+        positions.append(
+            select_prefetch_positions(
+                req=req,
+                layer_id=layer_id,
+                state=state,
+                runtime=runtime,
+                history_slices=history_slices,
+                full_page_table=full_page_table,
+                flat_k_cache=flat_k_cache,
+                device=device,
+            )
+        )
+        offset = next_offset
+
+    batch.smartcacher_layer_positions[layer_id] = positions
+
+
+def build_smartcacher_visible_positions(
+    batch: Batch, layer_id: int, device: torch.device
+) -> List[torch.Tensor] | None:
+    if batch.is_prefill:
+        return None
+
+    cached = batch.smartcacher_layer_positions.get(layer_id)
+    if cached is not None:
+        return cached
+
+    has_enabled_req = False
+    result: List[torch.Tensor] = []
+    for req in batch.padded_reqs:
+        state = req.smartcacher_state
+        if state is not None and state.enabled and state.status == "ready":
+            has_enabled_req = True
+            result.append(state.select_static_positions(layer_id, req.device_len, device))
+        else:
+            result.append(torch.arange(req.device_len, device=device, dtype=torch.long))
+    return result if has_enabled_req else None
+
+
+def select_static_positions(
+    budget_tokens: int,
+    seq_len: int,
+    sink_size: int,
+    window_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    if seq_len <= 0:
+        return torch.empty(0, dtype=torch.long, device=device)
+    sink_count = min(max(sink_size, 0), seq_len)
+    if sink_count >= seq_len or budget_tokens >= seq_len:
+        return torch.arange(seq_len, device=device, dtype=torch.long)
+    recent_count = max(window_size, budget_tokens - sink_count)
+    recent_count = min(max(recent_count, 0), seq_len - sink_count)
+    recent_start = max(sink_count, seq_len - recent_count)
+    sink_positions = torch.arange(sink_count, device=device, dtype=torch.long)
+    recent_positions = torch.arange(recent_start, seq_len, device=device, dtype=torch.long)
+    return torch.cat([sink_positions, recent_positions]).unique_consecutive()
+
+
+def select_always_keep_positions(
+    seq_len: int,
+    sink_size: int,
+    window_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return select_static_positions(
+        budget_tokens=max(seq_len, sink_size + window_size)
+        if seq_len <= sink_size + window_size
+        else sink_size + window_size,
+        seq_len=seq_len,
+        sink_size=sink_size,
+        window_size=window_size,
+        device=device,
+    )
+
+
+def select_prefetch_positions(
+    *,
+    req: Req,
+    layer_id: int,
+    state: SmartCacherRequestState,
+    runtime: SmartCacherRuntimeConfig,
+    history_slices: Sequence[torch.Tensor],
+    full_page_table: torch.Tensor,
+    flat_k_cache: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    static_positions = state.select_static_positions(layer_id, req.device_len, device)
+    budget_tokens = state.budget_for_layer(layer_id)
+    if budget_tokens is None or budget_tokens >= req.device_len:
+        return static_positions
+
+    always_keep = state.always_keep_positions(req.device_len, device)
+    remaining_quota = budget_tokens - len(always_keep)
+    if remaining_quota <= 0:
+        return always_keep
+    if len(history_slices) < max(1, state.history_layers):
+        return static_positions
+
+    predicted_query = _predict_query(
+        history_slices=history_slices[: state.history_layers],
+        partial_weight_q=runtime.get_partial_weight(layer_id, device, history_slices[0].dtype),
+        fusion_method=state.fusion_method,
+    )
+    if predicted_query is None:
+        return static_positions
+
+    cached_len = max(min(req.cached_len, req.device_len), 0)
+    if cached_len <= 0:
+        return always_keep
+    keep_mask = torch.zeros(cached_len, dtype=torch.bool, device=device)
+    keep_mask[always_keep[always_keep < cached_len]] = True
+    candidate_positions = torch.arange(cached_len, device=device, dtype=torch.long)[~keep_mask]
+    if len(candidate_positions) == 0:
+        return always_keep
+
+    cache_indices = full_page_table[req.table_idx, :cached_len]
+    key_states = flat_k_cache[cache_indices].reshape(cached_len, -1).float()
+    query_states = predicted_query.reshape(predicted_query.shape[0], -1).float()
+    skewing = runtime.get_skewing_matrix(layer_id, device, query_states.dtype)
+    query_states, key_states = _apply_skewing(query_states, key_states, skewing)
+    if query_states.numel() == 0 or key_states.numel() == 0:
+        return static_positions
+
+    min_dim = min(query_states.shape[1], key_states.shape[1])
+    if min_dim <= 0:
+        return static_positions
+    query_vec = query_states[:, :min_dim].mean(dim=0)
+    scores = torch.matmul(key_states[:, :min_dim], query_vec) / sqrt(float(min_dim))
+    candidate_scores = scores[candidate_positions]
+    if candidate_scores.numel() == 0:
+        return always_keep
+    threshold = candidate_scores.max() - state.alpha_for_layer(layer_id)
+    selected_mask = candidate_scores >= threshold
+    selected_positions = candidate_positions[selected_mask]
+    selected_scores = candidate_scores[selected_mask]
+    if len(selected_positions) > remaining_quota:
+        topk = torch.topk(selected_scores, k=remaining_quota).indices
+        selected_positions = selected_positions[topk]
+    final_positions = torch.cat([always_keep, selected_positions]).sort().values
+    return torch.unique_consecutive(final_positions)
+
+
+def _predict_query(
+    history_slices: Sequence[torch.Tensor],
+    partial_weight_q: torch.Tensor | None,
+    fusion_method: SmartCacherFusionMethod,
+) -> torch.Tensor | None:
+    if partial_weight_q is None or len(history_slices) == 0:
+        return None
+    fused_hidden = _fuse_history(history_slices, partial_weight_q.shape[0], fusion_method)
+    if fused_hidden is None:
+        return None
+    weight = partial_weight_q
+    if weight.dim() != 2:
+        weight = weight.view(weight.shape[0], -1)
+    input_dim = fused_hidden.shape[-1]
+    if weight.shape[0] < input_dim:
+        fused_hidden = fused_hidden[..., : weight.shape[0]]
+    elif weight.shape[0] > input_dim:
+        fused_hidden = torch.nn.functional.pad(fused_hidden, (0, weight.shape[0] - input_dim))
+    return torch.matmul(fused_hidden, weight)
+
+
+def _fuse_history(
+    history_slices: Sequence[torch.Tensor],
+    target_dim: int,
+    fusion_method: SmartCacherFusionMethod,
+) -> torch.Tensor | None:
+    if len(history_slices) == 0:
+        return None
+    histories = [hidden.float() for hidden in history_slices if hidden is not None]
+    if len(histories) == 0:
+        return None
+    if fusion_method == "simple_average":
+        fused = torch.stack(histories, dim=0).mean(dim=0)
+    elif fusion_method == "weighted_sum":
+        weights = torch.arange(len(histories), 0, -1, device=histories[0].device, dtype=histories[0].dtype)
+        weights = weights / weights.sum()
+        fused = torch.zeros_like(histories[0])
+        for idx, hidden in enumerate(histories):
+            fused += weights[idx] * hidden
+    elif fusion_method == "attention_fusion":
+        stacked = torch.stack(histories, dim=0)
+        query = stacked[-1]
+        scores = (stacked * query.unsqueeze(0)).mean(dim=-1)
+        weights = torch.softmax(scores.transpose(0, 1), dim=-1).transpose(0, 1).unsqueeze(-1)
+        fused = (weights * stacked).sum(dim=0)
+    else:
+        fused = torch.cat(histories, dim=-1)
+
+    if fused.shape[-1] == target_dim:
+        return fused
+    if fused.shape[-1] > target_dim:
+        return fused[..., :target_dim]
+    return torch.nn.functional.pad(fused, (0, target_dim - fused.shape[-1]))
+
+
+def _apply_skewing(
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    skewing_matrix: torch.Tensor | None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if skewing_matrix is None:
+        return query_states, key_states
+    matrix = skewing_matrix.float()
+    if matrix.dim() > 2:
+        matrix = matrix.view(matrix.shape[-2], matrix.shape[-1])
+    query_dim = query_states.shape[-1]
+    key_dim = key_states.shape[-1]
+    input_dim = min(matrix.shape[0], query_dim, key_dim)
+    if input_dim <= 0:
+        return query_states, key_states
+    matrix = matrix[:input_dim]
+    query_states = torch.matmul(query_states[:, :input_dim], matrix)
+    key_states = torch.matmul(key_states[:, :input_dim], matrix)
+    return query_states, key_states
+
+
+def _flatten_pair(q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    q_flat = q.reshape(q.shape[0], -1).float()
+    k_flat = k.reshape(k.shape[0], -1).float()
+    min_dim = min(q_flat.shape[1], k_flat.shape[1])
+    return q_flat[:, :min_dim], k_flat[:, :min_dim]
+
+
+def _minmax_normalize(values: Sequence[float], eps: float = 1e-6) -> List[float]:
+    if len(values) == 0:
+        return []
+    min_value = min(values)
+    max_value = max(values)
+    if max_value - min_value < eps:
+        return [0.5 for _ in values]
+    return [(value - min_value) / (max_value - min_value) for value in values]
+
+
+def _project_mean_with_bounds(
+    values: Sequence[float],
+    target_mean: float,
+    lower: float,
+    upper: float,
+    num_iters: int = 40,
+) -> List[float]:
+    if len(values) == 0:
+        return []
+    target_mean = min(max(target_mean, lower), upper)
+    low = lower - max(values)
+    high = upper - min(values)
+    projected = list(values)
+    for _ in range(num_iters):
+        mid = (low + high) / 2.0
+        projected = [min(max(value + mid, lower), upper) for value in values]
+        current_mean = sum(projected) / len(projected)
+        if current_mean < target_mean:
+            low = mid
+        else:
+            high = mid
+    return projected
+
+
+def _resolve_min_budget(prompt_len: int, sink_size: int, window_size: int) -> int:
+    if prompt_len <= 0:
+        return 0
+    if prompt_len <= sink_size:
+        return prompt_len
+    return min(prompt_len, max(sink_size + 1, sink_size + window_size))

@@ -7,6 +7,8 @@ import torch
 
 if TYPE_CHECKING:
     from minisgl.core import SamplingParams
+    from minisgl.smartcacher import SmartCacherRequestState
+    from minisgl.squeeze import SqueezeRequestState
 
     from .prefill import ChunkedReq
 
@@ -17,6 +19,8 @@ class PendingReq:
     input_ids: torch.Tensor
     sampling_params: SamplingParams
     chunked_req: ChunkedReq | None = None
+    squeeze_state: SqueezeRequestState | None = None
+    smartcacher_state: SmartCacherRequestState | None = None
 
     @property
     def input_len(self) -> int:

@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Tuple
 import torch
 from minisgl.core import get_global_ctx
 from minisgl.layers import BaseOP, OPList, ParallelLMHead, RMSNormFused, VocabParallelEmbedding
+from minisgl.smartcacher import SmartCacherRuntimeConfig
+from minisgl.squeeze import collect_hidden_cosine
 from minisgl.utils import nvtx_annotate
 
 from .base import BaseLLMModel
@@ -60,8 +62,19 @@ class MistralModel(BaseOP):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens.forward(input_ids)
         residual: torch.Tensor | None = None
-        for layer in self.layers.op_list:
+        batch = get_global_ctx().batch
+        smartcacher_runtime = batch.smartcacher_runtime or SmartCacherRuntimeConfig()
+        history: list[torch.Tensor] = []
+        for layer_id, layer in enumerate(self.layers.op_list):
+            if batch.is_decode and smartcacher_runtime.enable and smartcacher_runtime.effective_prefetch_enable:
+                batch.smartcacher_hidden_history = history[: smartcacher_runtime.history_layers]
+            x_before = x
             x, residual = layer.forward(x, residual)
+            collect_hidden_cosine(batch, layer_id, x_before, x)
+            if batch.is_decode and smartcacher_runtime.enable and smartcacher_runtime.effective_prefetch_enable:
+                history.insert(0, x.detach())
+                if len(history) > smartcacher_runtime.history_layers:
+                    history.pop()
         return self.norm.forward(x, residual)[0]
 
 

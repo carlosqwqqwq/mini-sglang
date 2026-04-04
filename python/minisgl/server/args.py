@@ -211,6 +211,186 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--squeeze-enable",
+        action="store_true",
+        dest="squeeze_enable",
+        help="Enable SqueezeAttention-style per-request layer budgets.",
+    )
+
+    parser.add_argument(
+        "--squeeze-policy",
+        type=str,
+        default=ServerArgs.squeeze_policy,
+        choices=["auto", "sliding_window", "sink_recent"],
+        help="Per-layer visibility policy used during decode.",
+    )
+
+    parser.add_argument(
+        "--squeeze-importance-method",
+        type=str,
+        default=ServerArgs.squeeze_importance_method,
+        choices=["hidden_cosine"],
+        help="Importance metric used during prompt profiling.",
+    )
+
+    parser.add_argument(
+        "--squeeze-cluster-count",
+        type=int,
+        default=ServerArgs.squeeze_cluster_count,
+        help="Number of clusters for per-layer budget planning.",
+    )
+
+    parser.add_argument(
+        "--squeeze-init-budget-ratio",
+        type=float,
+        default=ServerArgs.squeeze_init_budget_ratio,
+        help="Initial per-layer budget ratio before clustering.",
+    )
+
+    parser.add_argument(
+        "--squeeze-class3-budget-ratio",
+        type=float,
+        default=ServerArgs.squeeze_class3_budget_ratio,
+        help="Budget ratio assigned to the highest-importance cluster.",
+    )
+
+    parser.add_argument(
+        "--squeeze-sink-size",
+        type=int,
+        default=ServerArgs.squeeze_sink_size,
+        help="Sink token count for the sink+recent policy.",
+    )
+
+    parser.add_argument(
+        "--squeeze-budget-ref-tokens",
+        type=int,
+        default=ServerArgs.squeeze_budget_ref_tokens,
+        help="Optional fixed prompt length used for budget planning.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-enable",
+        action="store_true",
+        dest="smartcacher_enable",
+        help="Enable SmartCacher-style per-request continuous layer budgets.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-budget-ratio",
+        type=float,
+        default=ServerArgs.smartcacher_budget_ratio,
+        help="Target mean retention ratio across all layers.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-min-budget-ratio",
+        type=float,
+        default=ServerArgs.smartcacher_min_budget_ratio,
+        help="Lower bound for per-layer retention ratio.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-max-budget-ratio",
+        type=float,
+        default=ServerArgs.smartcacher_max_budget_ratio,
+        help="Upper bound for per-layer retention ratio.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-window-size",
+        type=int,
+        default=ServerArgs.smartcacher_window_size,
+        help="Recent-window size always kept by SmartCacher.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-sink-size",
+        type=int,
+        default=ServerArgs.smartcacher_sink_size,
+        help="Sink token count always kept by SmartCacher.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-importance-method",
+        type=str,
+        default=ServerArgs.smartcacher_importance_method,
+        choices=["qk_cosine"],
+        help="Importance metric used during SmartCacher prompt profiling.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-importance-smoothing",
+        type=float,
+        default=ServerArgs.smartcacher_importance_smoothing,
+        help="Smoothing factor for SmartCacher retention preferences.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-prefetch-enable",
+        action="store_true",
+        dest="smartcacher_prefetch_enable",
+        help="Enable dynamic SmartCacher prefetch based on layer history.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-history-layers",
+        type=int,
+        default=ServerArgs.smartcacher_history_layers,
+        help="Number of previous layers used by SmartCacher query prediction.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-fusion-method",
+        type=str,
+        default=ServerArgs.smartcacher_fusion_method,
+        choices=["weighted_sum", "attention_fusion", "concatenation", "simple_average"],
+        help="History fusion method used by SmartCacher prefetch.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-base-alpha",
+        type=float,
+        default=ServerArgs.smartcacher_base_alpha,
+        help="Base alpha value used by SmartCacher prefetch thresholding.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-alpha-scale",
+        type=float,
+        default=ServerArgs.smartcacher_alpha_scale,
+        help="Scale applied to normalized similarity when deriving alpha.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-partial-weight-dir",
+        type=str,
+        default=ServerArgs.smartcacher_partial_weight_dir,
+        help="Directory containing per-layer partial_weight_q artifacts.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-skewing-matrix-path",
+        type=str,
+        default=ServerArgs.smartcacher_skewing_matrix_path,
+        help="Optional skewing matrix artifact used by SmartCacher prefetch.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-partial-weight-ratio",
+        type=float,
+        default=ServerArgs.smartcacher_partial_weight_ratio,
+        help="Recorded partial weight ratio for experiment bookkeeping.",
+    )
+
+    parser.add_argument(
+        "--smartcacher-prefetch-missing-artifacts",
+        type=str,
+        default=ServerArgs.smartcacher_prefetch_missing_artifacts,
+        choices=["error", "disable"],
+        help="Whether missing SmartCacher prefetch artifacts should error or degrade to static mode.",
+    )
+
+    parser.add_argument(
         "--moe-backend",
         default=ServerArgs.moe_backend,
         choices=["auto"] + SUPPORTED_MOE_BACKENDS.supported_names(),

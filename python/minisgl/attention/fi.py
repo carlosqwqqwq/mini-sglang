@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Dict, List, Literal
 
@@ -9,6 +9,7 @@ import torch
 from minisgl.core import Batch, get_global_ctx
 from minisgl.distributed import get_tp_info
 from minisgl.env import ENV
+from minisgl.squeeze import build_layer_visible_positions
 from minisgl.utils import div_even, init_logger
 
 from .base import BaseAttnBackend, BaseAttnMetadata
@@ -60,6 +61,7 @@ class FIMetadata(BaseAttnMetadata):
     dtype:              torch.dtype
     wrapper:            BatchPrefillWithPagedKVCacheWrapper | BatchDecodeWithPagedKVCacheWrapper
     initialized:        bool = False
+    layer_views:        dict[int, "FIMetadata"] = field(default_factory=dict, init=False, repr=False)
     # fmt: on
 
     def __post_init__(self) -> None:
@@ -75,6 +77,54 @@ class FIMetadata(BaseAttnMetadata):
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
+
+    def get_layer_view(self, layer_id: int, batch: Batch) -> "FIMetadata":
+        if batch.is_prefill:
+            return self
+        if layer_id in self.layer_views:
+            return self.layer_views[layer_id]
+
+        device = self.indices.device
+        full_page_table = get_global_ctx().page_table
+        positions = build_layer_visible_positions(batch, layer_id, device)
+        if all(len(pos) == req.device_len for req, pos in zip(batch.padded_reqs, positions)):
+            return self
+
+        seq_lens = [len(pos) for pos in positions]
+        indices = [
+            full_page_table[req.table_idx, pos]
+            for req, pos in zip(batch.padded_reqs, positions)
+            if len(pos) > 0
+        ]
+        flat_indices = (
+            torch.cat(indices)
+            if indices
+            else torch.empty(0, dtype=self.indices.dtype, device=device)
+        )
+        cpu_kwargs = {
+            "device": "cpu",
+            "dtype": torch.int32,
+            "pin_memory": torch.cuda.is_available(),
+        }
+        cu_seqlens_k_cpu = torch.tensor([0] + seq_lens, **cpu_kwargs).cumsum_(dim=0)
+        seq_lens_cpu = torch.tensor(seq_lens, **cpu_kwargs)
+        metadata = FIMetadata(
+            cu_seqlens_q_cpu=self.cu_seqlens_q_cpu,
+            cu_seqlens_k_cpu=cu_seqlens_k_cpu,
+            cu_seqlens_q_gpu=self.cu_seqlens_q_gpu,
+            indices=flat_indices,
+            last_page_len_cpu=self.last_page_len_cpu,
+            num_qo_heads=self.num_qo_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            page_size=self.page_size,
+            pos_encoding_mode=self.pos_encoding_mode,
+            seq_lens_cpu=seq_lens_cpu,
+            dtype=self.dtype,
+            wrapper=self.wrapper,
+        )
+        self.layer_views[layer_id] = metadata
+        return metadata
 
 
 class FlashInferBackend(BaseAttnBackend):
@@ -179,7 +229,7 @@ class FlashInferBackend(BaseAttnBackend):
         def _flatten_cache(cache: torch.Tensor) -> torch.Tensor:  # treat page = 1
             return cache.view(-1, 1, cache.shape[2], cache.shape[3])
 
-        metadata = batch.attn_metadata
+        metadata = batch.attn_metadata.get_layer_view(layer_id, batch)
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)

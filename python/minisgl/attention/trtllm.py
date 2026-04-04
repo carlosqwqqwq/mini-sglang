@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List
 
 import torch
 from minisgl.core import Batch, get_global_ctx
+from minisgl.squeeze import build_layer_visible_positions
 
 from .base import BaseAttnBackend, BaseAttnMetadata
 from .utils import BaseCaptureData
@@ -27,9 +28,46 @@ class TRTLLMMetadata(BaseAttnMetadata):
     max_seqlen_q: int
 
     page_table: torch.Tensor
+    layer_views: dict[int, "TRTLLMMetadata"] = field(default_factory=dict, init=False, repr=False)
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
+
+    def get_layer_view(self, layer_id: int, batch: Batch) -> "TRTLLMMetadata":
+        if batch.is_prefill or self.max_seqlen_q != 1:
+            return self
+        if layer_id in self.layer_views:
+            return self.layer_views[layer_id]
+
+        device = self.page_table.device
+        full_page_table = get_global_ctx().page_table
+        positions = build_layer_visible_positions(batch, layer_id, device)
+        if all(len(pos) == req.device_len for req, pos in zip(batch.padded_reqs, positions)):
+            return self
+
+        seq_lens = [len(pos) for pos in positions]
+        max_len = max(seq_lens, default=0)
+        page_table = torch.zeros(
+            (len(positions), max_len),
+            dtype=self.page_table.dtype,
+            device=device,
+        )
+        for idx, (req, pos) in enumerate(zip(batch.padded_reqs, positions)):
+            if len(pos) > 0:
+                page_table[idx, : len(pos)] = full_page_table[req.table_idx, pos]
+
+        cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        cu_seqlens_k = torch.tensor([0] + seq_lens, dtype=torch.int32, device=device).cumsum_(dim=0)
+        metadata = TRTLLMMetadata(
+            cu_seqlens_k=cu_seqlens_k,
+            cu_seqlens_q=self.cu_seqlens_q,
+            cache_seqlens=cache_seqlens,
+            max_seqlen_k=max_len,
+            max_seqlen_q=self.max_seqlen_q,
+            page_table=page_table,
+        )
+        self.layer_views[layer_id] = metadata
+        return metadata
 
 
 class TensorRTLLMBackend(BaseAttnBackend):
@@ -52,7 +90,7 @@ class TensorRTLLMBackend(BaseAttnBackend):
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
-        metadata = batch.attn_metadata
+        metadata = batch.attn_metadata.get_layer_view(layer_id, batch)
         assert isinstance(metadata, TRTLLMMetadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         kv_cache = (self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id))
