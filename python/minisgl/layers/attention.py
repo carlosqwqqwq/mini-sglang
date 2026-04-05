@@ -52,8 +52,10 @@ class AttentionLayer(StateLessOP):
             self.q_norm.forward_inplace(q.view(-1, self.num_qo_heads, self.head_dim))
         if self.k_norm is not None:
             self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
-        collect_qk_cosine(ctx.batch, self.layer_id, q, k)
-        prepare_smartcacher_layer(ctx.batch, self.layer_id)
+        _sc_runtime = ctx.batch.smartcacher_runtime
+        if _sc_runtime is not None and _sc_runtime.enable:
+            collect_qk_cosine(ctx.batch, self.layer_id, q, k)
+            prepare_smartcacher_layer(ctx.batch, self.layer_id)
         q, k = self.rotary.forward(ctx.batch.positions, q, k)
         q = q.view(-1, self.num_qo_heads, self.head_dim)
         o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)

@@ -15,6 +15,22 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Module-level arange cache: device -> long tensor [0, 1, ..., max_cached_len-1]
+# Grows as needed. Used to avoid torch.arange() GPU kernel launches in hot paths.
+_arange_cache: Dict[torch.device, torch.Tensor] = {}
+
+
+def _cached_arange(length: int, device: torch.device) -> torch.Tensor:
+    """Return arange(length) on device, reusing a cached buffer when possible."""
+    if length <= 0:
+        return torch.empty(0, device=device, dtype=torch.long)
+    cached = _arange_cache.get(device)
+    if cached is None or len(cached) < length:
+        new_len = max(length, len(cached) * 2 if cached is not None else length)
+        cached = torch.arange(new_len, device=device, dtype=torch.long)
+        _arange_cache[device] = cached
+    return cached[:length]
+
 SmartCacherImportanceMethod = Literal["qk_cosine"]
 SmartCacherFusionMethod = Literal[
     "weighted_sum",
@@ -155,6 +171,8 @@ class SmartCacherRequestState:
     layer_budget_tokens: List[int] | None = None
     normalized_similarity: List[float] | None = None
     alpha_values: List[float] | None = None
+    # Cache for select_static_positions: (layer_id, seq_len) -> tensor
+    _static_pos_cache: Dict[Tuple[int, int], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
     def create(
@@ -241,14 +259,20 @@ class SmartCacherRequestState:
             or self.layer_budget_tokens is None
             or not (0 <= layer_id < len(self.layer_budget_tokens))
         ):
-            return torch.arange(seq_len, device=device, dtype=torch.long)
-        return select_static_positions(
+            return _cached_arange(seq_len, device)
+        cache_key = (layer_id, seq_len)
+        cached = self._static_pos_cache.get(cache_key)
+        if cached is not None and cached.device == device:
+            return cached
+        result = select_static_positions(
             budget_tokens=self.layer_budget_tokens[layer_id],
             seq_len=seq_len,
             sink_size=self.sink_size,
             window_size=self.window_size,
             device=device,
         )
+        self._static_pos_cache[cache_key] = result
+        return result
 
     def always_keep_positions(self, seq_len: int, device: torch.device) -> torch.Tensor:
         return select_always_keep_positions(
@@ -268,11 +292,40 @@ class SmartCacherRequestState:
             return None
         return self.layer_budget_tokens[layer_id]
 
+    def get_budget_summary(self) -> List[Dict]:
+        """Return per-layer budget allocation summary.
+
+        Returns a list of dicts, one per layer, with keys:
+            layer_idx, budget_tokens, total_tokens, ratio
+        """
+        if not self.enabled or self.layer_budget_tokens is None:
+            return []
+        result = []
+        for i, budget in enumerate(self.layer_budget_tokens):
+            ratio = budget / self.prompt_len if self.prompt_len > 0 else 0.0
+            result.append({
+                "layer_idx": i,
+                "budget_tokens": budget,
+                "total_tokens": self.prompt_len,
+                "ratio": round(ratio, 4),
+            })
+        return result
+
 
 def collect_qk_cosine(
     batch: Batch, layer_id: int, q_before_rope: torch.Tensor, k_before_rope: torch.Tensor
 ) -> None:
     if not batch.is_prefill:
+        return
+
+    # Fast path: skip expensive GPU ops if no request is profiling
+    has_profiling = any(
+        req.smartcacher_state is not None
+        and req.smartcacher_state.enabled
+        and req.smartcacher_state.status == "profiling"
+        for req in batch.reqs
+    )
+    if not has_profiling:
         return
 
     trace: SmartCacherTraceMap = batch.smartcacher_trace or {}
@@ -331,7 +384,7 @@ def prepare_smartcacher_layer(batch: Batch, layer_id: int) -> None:
             or state.status != "ready"
             or req.extend_len <= 0
         ):
-            positions.append(torch.arange(req.device_len, device=device, dtype=torch.long))
+            positions.append(_cached_arange(req.device_len, device))
             offset = next_offset
             continue
 
@@ -371,7 +424,7 @@ def build_smartcacher_visible_positions(
             has_enabled_req = True
             result.append(state.select_static_positions(layer_id, req.device_len, device))
         else:
-            result.append(torch.arange(req.device_len, device=device, dtype=torch.long))
+            result.append(_cached_arange(req.device_len, device))
     return result if has_enabled_req else None
 
 
@@ -386,12 +439,12 @@ def select_static_positions(
         return torch.empty(0, dtype=torch.long, device=device)
     sink_count = min(max(sink_size, 0), seq_len)
     if sink_count >= seq_len or budget_tokens >= seq_len:
-        return torch.arange(seq_len, device=device, dtype=torch.long)
+        return _cached_arange(seq_len, device)
     recent_count = max(window_size, budget_tokens - sink_count)
     recent_count = min(max(recent_count, 0), seq_len - sink_count)
     recent_start = max(sink_count, seq_len - recent_count)
-    sink_positions = torch.arange(sink_count, device=device, dtype=torch.long)
-    recent_positions = torch.arange(recent_start, seq_len, device=device, dtype=torch.long)
+    sink_positions = _cached_arange(sink_count, device)
+    recent_positions = _cached_arange(seq_len, device)[recent_start:]
     return torch.cat([sink_positions, recent_positions]).unique_consecutive()
 
 
@@ -448,7 +501,7 @@ def select_prefetch_positions(
         return always_keep
     keep_mask = torch.zeros(cached_len, dtype=torch.bool, device=device)
     keep_mask[always_keep[always_keep < cached_len]] = True
-    candidate_positions = torch.arange(cached_len, device=device, dtype=torch.long)[~keep_mask]
+    candidate_positions = _cached_arange(cached_len, device)[~keep_mask]
     if len(candidate_positions) == 0:
         return always_keep
 

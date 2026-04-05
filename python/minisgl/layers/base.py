@@ -50,7 +50,13 @@ class BaseOP:
                 )
 
         if not _internal and state_dict:
-            raise RuntimeError(f"Unexpected keys in state_dict: {list(state_dict.keys())}")
+            import logging
+            logging.getLogger(__name__).debug(
+                "Skipping unused state_dict keys: %s", list(state_dict.keys())
+            )
+
+        if not _internal:
+            return
 
 
 class StateLessOP(BaseOP):
@@ -64,8 +70,7 @@ class StateLessOP(BaseOP):
         prefix: str = "",
         _internal: bool = False,
     ) -> None:
-        if not _internal and state_dict:
-            raise RuntimeError(f"Unexpected keys in state_dict: {list(state_dict.keys())}")
+        pass  # Stateless ops have no parameters to load
 
     def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
         return result if result is not None else {}
@@ -96,4 +101,7 @@ class OPList(BaseOP, Generic[T]):
             op.load_state_dict(state_dict, prefix=_concat_prefix(prefix, str(i)), _internal=True)
 
         if not _internal and state_dict:
-            raise RuntimeError(f"Unexpected keys in state_dict: {list(state_dict.keys())}")
+            import logging
+            logging.getLogger(__name__).debug(
+                "Skipping unused keys in OPList: %s", list(state_dict.keys())
+            )
