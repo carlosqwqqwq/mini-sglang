@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
 import torch
 from minisgl.core import Batch, Req
 from minisgl.env import ENV
+from minisgl.metrics import SchedulerMetrics
 from minisgl.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -113,6 +115,10 @@ class Scheduler(SchedulerIOMixin):
         self.prefill_budget = config.max_extend_tokens
         # self.config = config
 
+        # Metrics collector for observability
+        self._metrics = SchedulerMetrics()
+        self._metrics_flush_counter: int = 0
+
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
 
@@ -120,6 +126,7 @@ class Scheduler(SchedulerIOMixin):
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
         self.cache_manager.check_integrity()
+        self._maybe_flush_metrics(force=True)
 
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """
@@ -201,11 +208,14 @@ class Scheduler(SchedulerIOMixin):
                     self.decode_manager.remove_req(req)
                     self._free_req_resources(req)
                     new_finished_reqs.add(req)
+                    # Record request completion in metrics
+                    self._metrics.on_request_finish(req.uid)
                 elif batch.is_prefill:  # for prefill, non-chunk req, cache the prefix
                     self.cache_manager.cache_req(req, finished=False)
 
         self.finished_reqs = new_finished_reqs
         self.send_result(reply)
+        self._maybe_flush_metrics()
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):
@@ -242,6 +252,12 @@ class Scheduler(SchedulerIOMixin):
         self.table_manager.free(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
 
+    def _maybe_flush_metrics(self, force: bool = False) -> None:
+        """Flush scheduler metrics to the shared file every ~10 iterations."""
+        self._metrics_flush_counter += 1
+        if force or self._metrics_flush_counter % 10 == 0:
+            self._metrics.flush_to_file()
+
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
@@ -266,7 +282,19 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
         )
-        return self._prepare_batch(batch) if batch else None
+        if batch is None:
+            return None
+
+        # Instrument per-request timing for the scheduled phase
+        if batch.is_prefill:
+            for req in batch.reqs:
+                if not isinstance(req, ChunkedReq):
+                    self._metrics.on_prefill_start(req.uid)
+        else:
+            for req in batch.reqs:
+                self._metrics.on_decode_start(req.uid)
+
+        return self._prepare_batch(batch)
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
@@ -275,6 +303,21 @@ class Scheduler(SchedulerIOMixin):
         self._finalize_prefill_batch(batch)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
+
+        # Instrument: record prefill end or decode token
+        if batch.is_prefill:
+            for req in batch.reqs:
+                if not isinstance(req, ChunkedReq):
+                    self._metrics.on_prefill_end(req.uid)
+                    # Log budget summary after SmartCacher finalizes
+                    if req.smartcacher_state is not None:
+                        summary = req.smartcacher_state.get_budget_summary()
+                        if summary:
+                            self._metrics.add_budget_summary(summary)
+        else:
+            for req in batch.reqs:
+                self._metrics.on_decode_token(req.uid)
+
         return forward_output
 
     def _finalize_prefill_batch(self, batch: Batch) -> None:

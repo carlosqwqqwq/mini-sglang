@@ -10,9 +10,10 @@ from typing import Callable, Dict, List, Literal, Tuple
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from minisgl.core import SamplingParams
 from minisgl.env import ENV
+from minisgl.metrics import FrontendMetrics
 from minisgl.message import (
     AbortMsg,
     BaseFrontendMsg,
@@ -106,12 +107,19 @@ class FrontendManager:
     initialized: bool = False
     ack_map: Dict[int, List[UserReply]] = field(default_factory=dict)
     event_map: Dict[int, asyncio.Event] = field(default_factory=dict)
+    # Frontend-side metrics
+    frontend_metrics: FrontendMetrics = field(default_factory=FrontendMetrics)
+    # Per-request timing: uid -> (start_time, ttft_or_None, output_token_count)
+    _request_timing: Dict[int, Tuple[float, float | None, int]] = field(
+        default_factory=dict
+    )
 
     def new_user(self) -> int:
         uid = self.uid_counter
         self.uid_counter += 1
         self.ack_map[uid] = []
         self.event_map[uid] = asyncio.Event()
+        self._request_timing[uid] = (time.time(), None, 0)
         return uid
 
     async def listen(self):
@@ -151,15 +159,28 @@ class FrontendManager:
         del self.event_map[uid]
 
     async def stream_generate(self, uid: int):
+        first_chunk = True
+        chunk_count = 0
         async for ack in self.wait_for_ack(uid):
+            if first_chunk:
+                # Record TTFT
+                timing_entry = self._request_timing.get(uid)
+                if timing_entry is not None:
+                    start_t = timing_entry[0]
+                    self._request_timing[uid] = (start_t, time.time() - start_t, 0)
+                first_chunk = False
             yield f"data: {ack.incremental_output}\n".encode()
+            if ack.incremental_output:
+                chunk_count += 1
             if ack.finished:
                 break
         yield "data: [DONE]\n".encode()
+        self._record_request_done(uid, chunk_count)
         logger.debug("Finished streaming response for user %s", uid)
 
     async def stream_chat_completions(self, uid: int):
         first_chunk = True
+        chunk_count = 0
         async for ack in self.wait_for_ack(uid):
             delta = {}
             if first_chunk:
@@ -167,6 +188,7 @@ class FrontendManager:
                 first_chunk = False
             if ack.incremental_output:
                 delta["content"] = ack.incremental_output
+                chunk_count += 1
 
             chunk = {
                 "id": f"cmpl-{uid}",
@@ -186,6 +208,7 @@ class FrontendManager:
         }
         yield f"data: {json.dumps(end_chunk)}\n\n".encode()
         yield b"data: [DONE]\n\n"
+        self._record_request_done(uid, chunk_count)
         logger.debug("Finished streaming response for user %s", uid)
 
     async def stream_with_cancellation(self, generator, request: Request, uid: int):
@@ -213,6 +236,19 @@ class FrontendManager:
         self.send_tokenizer.stop()
         self.recv_tokenizer.stop()
 
+    def _record_request_done(self, uid: int, output_chunks: int) -> None:
+        """Record metrics for a completed request."""
+        timing_entry = self._request_timing.pop(uid, None)
+        if timing_entry is None:
+            return
+        start_t, ttft, _ = timing_entry
+        total_time = time.time() - start_t
+        self.frontend_metrics.on_request_complete(
+            ttft_s=ttft,
+            output_tokens=output_chunks,
+            total_time_s=total_time,
+        )
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -224,6 +260,18 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="MiniSGL API Server", version="0.0.1", lifespan=lifespan)
+
+
+@app.get("/metrics")
+async def metrics():
+    """Return observability metrics as JSON.
+
+    Combines frontend-side stats with scheduler-side GPU/KV cache data
+    read from a shared metrics file written by the scheduler process.
+    """
+    state = get_global_state()
+    snapshot = state.frontend_metrics.get_metrics_snapshot()
+    return JSONResponse(content=snapshot)
 
 
 @app.post("/generate")

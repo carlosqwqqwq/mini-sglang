@@ -226,6 +226,16 @@ def _adjust_config(config: EngineConfig):
     if config.squeeze_enable and config.smartcacher_enable:
         raise ValueError("SqueezeAttention and SmartCacher cannot be enabled together.")
 
+    # Benchmark mode: disable CUDA Graph for ALL configs (including baseline)
+    # so that comparisons between baseline and SmartCacher are fair.
+    if config.benchmark_mode:
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
+        logger.warning_rank0(
+            "Benchmark mode is active: CUDA graph capture is disabled for ALL "
+            "configurations to ensure fair performance comparisons."
+        )
+
     if config.attention_backend == "auto":
         if config.smartcacher_enable:
             backend = "fa,fi" if is_sm90_supported() else "fi"

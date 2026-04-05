@@ -56,6 +56,7 @@ class EngineConfig:
     smartcacher_skewing_matrix_path: str | None = None
     smartcacher_partial_weight_ratio: float = 0.2
     smartcacher_prefetch_missing_artifacts: Literal["error", "disable"] = "error"
+    benchmark_mode: bool = False
 
     @cached_property
     def hf_config(self):

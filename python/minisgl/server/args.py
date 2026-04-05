@@ -398,6 +398,14 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--benchmark-mode",
+        action="store_true",
+        dest="benchmark_mode",
+        help="Disable CUDA Graph for ALL configs (including baseline) to ensure "
+        "fair performance comparisons between baseline and SmartCacher.",
+    )
+
+    parser.add_argument(
         "--shell-mode",
         action="store_true",
         help="Run the server in shell mode.",
