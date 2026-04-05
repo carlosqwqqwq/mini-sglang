@@ -19,6 +19,12 @@ if TYPE_CHECKING:
     from minisgl.core import Batch
 
 
+def _cached_arange(length: int, device: torch.device) -> torch.Tensor:
+    """Return arange(length) on device, delegating to smartcacher's shared cache."""
+    from minisgl.smartcacher import _cached_arange as _sc_arange
+    return _sc_arange(length, device)
+
+
 SqueezePolicy = Literal["auto", "sliding_window", "sink_recent"]
 SqueezeImportanceMethod = Literal["hidden_cosine"]
 SqueezeStatus = Literal["profiling", "ready", "disabled"]
@@ -143,7 +149,7 @@ class SqueezeRequestState:
             or self.layer_windows is None
             or not (0 <= layer_id < len(self.layer_windows))
         ):
-            return torch.arange(seq_len, device=device, dtype=torch.long)
+            return _cached_arange(seq_len, device)
         if self.policy == "sliding_window":
             return select_sliding_window_positions(self.layer_windows[layer_id], seq_len, device)
         return select_sink_recent_positions(
@@ -183,7 +189,7 @@ def collect_hidden_cosine(batch: Batch, layer_id: int, x_before: torch.Tensor, x
 def select_sliding_window_positions(window_tokens: int, seq_len: int, device: torch.device) -> torch.Tensor:
     actual_window = min(max(window_tokens, 1), seq_len)
     start = max(seq_len - actual_window, 0)
-    return torch.arange(start, seq_len, device=device, dtype=torch.long)
+    return _cached_arange(seq_len, device)[start:]
 
 
 def select_sink_recent_positions(
@@ -193,16 +199,16 @@ def select_sink_recent_positions(
     device: torch.device,
 ) -> torch.Tensor:
     if seq_len <= sink_size:
-        return torch.arange(seq_len, device=device, dtype=torch.long)
+        return _cached_arange(seq_len, device)
 
     actual_window = min(max(window_tokens, sink_size + 1), seq_len)
     if actual_window >= seq_len:
-        return torch.arange(seq_len, device=device, dtype=torch.long)
+        return _cached_arange(seq_len, device)
 
     recent_size = max(actual_window - sink_size, 0)
-    sink_positions = torch.arange(min(sink_size, seq_len), device=device, dtype=torch.long)
+    sink_positions = _cached_arange(min(sink_size, seq_len), device)
     recent_start = max(seq_len - recent_size, sink_size)
-    recent_positions = torch.arange(recent_start, seq_len, device=device, dtype=torch.long)
+    recent_positions = _cached_arange(seq_len, device)[recent_start:]
     if len(recent_positions) == 0:
         return sink_positions
     return torch.cat([sink_positions, recent_positions]).unique_consecutive()
@@ -219,7 +225,7 @@ def build_layer_visible_positions(batch: Batch, layer_id: int, device: torch.dev
     for req in batch.padded_reqs:
         state = req.squeeze_state
         if batch.is_prefill or state is None:
-            result.append(torch.arange(req.device_len, device=device, dtype=torch.long))
+            result.append(_cached_arange(req.device_len, device))
             continue
         result.append(state.select_positions(layer_id, req.device_len, device))
     return result

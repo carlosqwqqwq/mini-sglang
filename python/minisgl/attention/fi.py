@@ -62,6 +62,7 @@ class FIMetadata(BaseAttnMetadata):
     wrapper:            BatchPrefillWithPagedKVCacheWrapper | BatchDecodeWithPagedKVCacheWrapper
     initialized:        bool = False
     layer_views:        dict[int, "FIMetadata"] = field(default_factory=dict, init=False, repr=False)
+    _layer_view_cache_key: tuple | None = field(default=None, init=False, repr=False)
     # fmt: on
 
     def __post_init__(self) -> None:
@@ -78,7 +79,14 @@ class FIMetadata(BaseAttnMetadata):
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
 
-    def get_layer_view(self, layer_id: int, batch: Batch) -> "FIMetadata":
+    def _compute_layer_view_key(self, positions: list, batch: Batch) -> tuple:
+        """Compute a hashable key from the positions to detect identical layer views."""
+        return tuple(
+            (req.table_idx, len(pos), req.device_len)
+            for req, pos in zip(batch.padded_reqs, positions)
+        )
+
+    def get_layer_view(self, layer_id: int, batch: Batch, backend: FlashInferBackend | None = None) -> "FIMetadata":
         if batch.is_prefill:
             return self
         if layer_id in self.layer_views:
@@ -89,6 +97,14 @@ class FIMetadata(BaseAttnMetadata):
         positions = build_layer_visible_positions(batch, layer_id, device)
         if all(len(pos) == req.device_len for req, pos in zip(batch.padded_reqs, positions)):
             return self
+
+        # Check if positions are identical to a previously computed layer view
+        view_key = self._compute_layer_view_key(positions, batch)
+        if view_key == self._layer_view_cache_key:
+            if self.layer_views:
+                any_view = next(iter(self.layer_views.values()))
+                self.layer_views[layer_id] = any_view
+                return any_view
 
         seq_lens = [len(pos) for pos in positions]
         indices = [
@@ -124,6 +140,7 @@ class FIMetadata(BaseAttnMetadata):
             wrapper=self.wrapper,
         )
         self.layer_views[layer_id] = metadata
+        self._layer_view_cache_key = view_key
         return metadata
 
 
@@ -229,7 +246,7 @@ class FlashInferBackend(BaseAttnBackend):
         def _flatten_cache(cache: torch.Tensor) -> torch.Tensor:  # treat page = 1
             return cache.view(-1, 1, cache.shape[2], cache.shape[3])
 
-        metadata = batch.attn_metadata.get_layer_view(layer_id, batch)
+        metadata = batch.attn_metadata.get_layer_view(layer_id, batch, backend=self)
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)

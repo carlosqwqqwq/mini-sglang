@@ -14,7 +14,7 @@ class BaseAttnMetadata(ABC):
     @abstractmethod
     def get_last_indices(self, bs: int) -> torch.Tensor: ...
 
-    def get_layer_view(self, layer_id: int, batch: Batch) -> BaseAttnMetadata:
+    def get_layer_view(self, layer_id: int, batch: Batch, **kwargs) -> BaseAttnMetadata:
         return self
 
 
