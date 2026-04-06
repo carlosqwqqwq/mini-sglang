@@ -81,6 +81,7 @@ class Scheduler(SchedulerIOMixin):
             budget_ratio=config.smartcacher_budget_ratio,
             min_budget_ratio=config.smartcacher_min_budget_ratio,
             max_budget_ratio=config.smartcacher_max_budget_ratio,
+            budget_quant_steps=config.smartcacher_budget_quant_steps,
             window_size=config.smartcacher_window_size,
             sink_size=config.smartcacher_sink_size,
             importance_method=config.smartcacher_importance_method,

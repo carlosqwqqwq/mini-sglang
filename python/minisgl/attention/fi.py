@@ -62,7 +62,7 @@ class FIMetadata(BaseAttnMetadata):
     wrapper:            BatchPrefillWithPagedKVCacheWrapper | BatchDecodeWithPagedKVCacheWrapper
     initialized:        bool = False
     layer_views:        dict[int, "FIMetadata"] = field(default_factory=dict, init=False, repr=False)
-    _layer_view_cache_key: tuple | None = field(default=None, init=False, repr=False)
+    _view_by_key:       dict[tuple, "FIMetadata"] = field(default_factory=dict, init=False, repr=False)
     # fmt: on
 
     def __post_init__(self) -> None:
@@ -98,13 +98,12 @@ class FIMetadata(BaseAttnMetadata):
         if all(len(pos) == req.device_len for req, pos in zip(batch.padded_reqs, positions)):
             return self
 
-        # Check if positions are identical to a previously computed layer view
+        # Check if positions match a previously computed layer view (multi-key cache)
         view_key = self._compute_layer_view_key(positions, batch)
-        if view_key == self._layer_view_cache_key:
-            if self.layer_views:
-                any_view = next(iter(self.layer_views.values()))
-                self.layer_views[layer_id] = any_view
-                return any_view
+        cached_view = self._view_by_key.get(view_key)
+        if cached_view is not None:
+            self.layer_views[layer_id] = cached_view
+            return cached_view
 
         seq_lens = [len(pos) for pos in positions]
         indices = [
@@ -140,7 +139,7 @@ class FIMetadata(BaseAttnMetadata):
             wrapper=self.wrapper,
         )
         self.layer_views[layer_id] = metadata
-        self._layer_view_cache_key = view_key
+        self._view_by_key[view_key] = metadata
         return metadata
 
 

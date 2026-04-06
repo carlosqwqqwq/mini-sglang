@@ -48,6 +48,7 @@ class SmartCacherRuntimeConfig:
     budget_ratio: float = 0.5
     min_budget_ratio: float = 0.3
     max_budget_ratio: float = 1.0
+    budget_quant_steps: int = 0
     window_size: int = 32
     sink_size: int = 4
     importance_method: SmartCacherImportanceMethod = "qk_cosine"
@@ -166,12 +167,13 @@ class SmartCacherRequestState:
     alpha_scale: float
     prompt_len: int
     num_layers: int
+    budget_quant_steps: int
     qk_cosine_sums: List[float]
     token_counts: List[int]
     layer_budget_tokens: List[int] | None = None
     normalized_similarity: List[float] | None = None
     alpha_values: List[float] | None = None
-    # Cache for select_static_positions: (layer_id, seq_len) -> tensor
+    # Cache for select_static_positions: (budget_tokens, seq_len) -> tensor
     _static_pos_cache: Dict[Tuple[int, int], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
@@ -196,6 +198,7 @@ class SmartCacherRequestState:
             alpha_scale=config.alpha_scale,
             prompt_len=prompt_len,
             num_layers=config.num_layers,
+            budget_quant_steps=config.budget_quant_steps,
             qk_cosine_sums=[0.0 for _ in range(config.num_layers)],
             token_counts=[0 for _ in range(config.num_layers)],
         )
@@ -246,6 +249,11 @@ class SmartCacherRequestState:
             )
             for ratio in projected
         ]
+        # Quantize budgets to reduce unique plan() calls in FlashInfer
+        if self.budget_quant_steps > 0:
+            self.layer_budget_tokens = _quantize_budgets(
+                self.layer_budget_tokens, self.budget_quant_steps
+            )
         self.normalized_similarity = normalized
         self.alpha_values = [
             self.base_alpha + value * self.alpha_scale for value in normalized
@@ -260,12 +268,15 @@ class SmartCacherRequestState:
             or not (0 <= layer_id < len(self.layer_budget_tokens))
         ):
             return _cached_arange(seq_len, device)
-        cache_key = (layer_id, seq_len)
+        budget = self.layer_budget_tokens[layer_id]
+        # Cache by (budget_tokens, seq_len) so layers sharing the same budget
+        # also share position tensors — reduces repeated tensor construction.
+        cache_key = (budget, seq_len)
         cached = self._static_pos_cache.get(cache_key)
         if cached is not None and cached.device == device:
             return cached
         result = select_static_positions(
-            budget_tokens=self.layer_budget_tokens[layer_id],
+            budget_tokens=budget,
             seq_len=seq_len,
             sink_size=self.sink_size,
             window_size=self.window_size,
@@ -655,3 +666,25 @@ def _resolve_min_budget(prompt_len: int, sink_size: int, window_size: int) -> in
     if prompt_len <= sink_size:
         return prompt_len
     return min(prompt_len, max(sink_size + 1, sink_size + window_size))
+
+
+def _quantize_budgets(budgets: List[int], num_steps: int) -> List[int]:
+    """Quantize layer budgets into *num_steps* discrete levels.
+
+    Layers with similar budgets are mapped to the same level, reducing the
+    number of unique attention configurations (and thus wrapper.plan() calls)
+    in FlashInfer during decode.
+    """
+    if num_steps <= 0 or len(budgets) <= 1:
+        return budgets
+    min_b, max_b = min(budgets), max(budgets)
+    if min_b == max_b:
+        return budgets
+    # num_steps=1: collapse all budgets to the mean
+    if num_steps == 1:
+        mean_b = int(round((min_b + max_b) / 2))
+        return [mean_b for _ in budgets]
+    step = (max_b - min_b) / (num_steps - 1)
+    if step == 0:
+        return budgets
+    return [int(min_b + round((b - min_b) / step) * step) for b in budgets]

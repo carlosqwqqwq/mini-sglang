@@ -391,6 +391,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--smartcacher-budget-quant-steps",
+        type=int,
+        default=ServerArgs.smartcacher_budget_quant_steps,
+        help="Quantize per-layer budgets into N discrete steps to reduce unique FlashInfer plan() calls. 0=disabled.",
+    )
+
+    parser.add_argument(
         "--moe-backend",
         default=ServerArgs.moe_backend,
         choices=["auto"] + SUPPORTED_MOE_BACKENDS.supported_names(),
