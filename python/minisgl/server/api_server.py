@@ -109,7 +109,7 @@ class FrontendManager:
     event_map: Dict[int, asyncio.Event] = field(default_factory=dict)
     # Frontend-side metrics
     frontend_metrics: FrontendMetrics = field(default_factory=FrontendMetrics)
-    # Per-request timing: uid -> (start_time, ttft_or_None, output_token_count)
+    # Per-request timing: uid -> (start_time, ttft_or_None, output_chunk_count)
     _request_timing: Dict[int, Tuple[float, float | None, int]] = field(
         default_factory=dict
     )
@@ -169,12 +169,13 @@ class FrontendManager:
                     start_t = timing_entry[0]
                     self._request_timing[uid] = (start_t, time.time() - start_t, 0)
                 first_chunk = False
-            yield f"data: {ack.incremental_output}\n".encode()
+            payload = {"text": ack.incremental_output}
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
             if ack.incremental_output:
                 chunk_count += 1
             if ack.finished:
                 break
-        yield "data: [DONE]\n".encode()
+        yield b"data: [DONE]\n\n"
         self._record_request_done(uid, chunk_count)
         logger.debug("Finished streaming response for user %s", uid)
 
@@ -245,7 +246,7 @@ class FrontendManager:
         total_time = time.time() - start_t
         self.frontend_metrics.on_request_complete(
             ttft_s=ttft,
-            output_tokens=output_chunks,
+            output_chunks=output_chunks,
             total_time_s=total_time,
         )
 

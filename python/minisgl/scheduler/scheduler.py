@@ -315,6 +315,7 @@ class Scheduler(SchedulerIOMixin):
                         summary = req.smartcacher_state.get_budget_summary()
                         if summary:
                             self._metrics.add_budget_summary(summary)
+                            self._metrics.set_kv_cache_per_layer(summary)
         else:
             for req in batch.reqs:
                 self._metrics.on_decode_token(req.uid)

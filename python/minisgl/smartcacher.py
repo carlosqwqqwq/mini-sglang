@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Literal, Sequence, Tuple
 
 import torch
-
 from minisgl.utils import init_logger
 
 if TYPE_CHECKING:
@@ -39,7 +38,21 @@ SmartCacherFusionMethod = Literal[
     "simple_average",
 ]
 SmartCacherStatus = Literal["profiling", "ready", "disabled"]
-SmartCacherTraceMap = Dict[int, Dict[int, Tuple[float, int]]]
+SmartCacherTraceStat = Tuple[float, float, int]
+SmartCacherTraceMap = Dict[int, Dict[int, SmartCacherTraceStat]]
+
+
+@dataclass(frozen=True)
+class SmartCacherLayerProfile:
+    layer_id: int
+    mean_qk_cosine: float
+    qk_std: float
+    normalized_similarity: float
+    normalized_variance: float
+    importance_score: float
+    budget_ratio: float = 0.0
+    budget_tokens: int = 0
+    alpha: float = 0.0
 
 
 @dataclass
@@ -48,7 +61,7 @@ class SmartCacherRuntimeConfig:
     budget_ratio: float = 0.5
     min_budget_ratio: float = 0.3
     max_budget_ratio: float = 1.0
-    budget_quant_steps: int = 0
+    budget_quant_steps: int = 4
     window_size: int = 32
     sink_size: int = 4
     importance_method: SmartCacherImportanceMethod = "qk_cosine"
@@ -169,10 +182,12 @@ class SmartCacherRequestState:
     num_layers: int
     budget_quant_steps: int
     qk_cosine_sums: List[float]
+    qk_cosine_sq_sums: List[float]
     token_counts: List[int]
     layer_budget_tokens: List[int] | None = None
     normalized_similarity: List[float] | None = None
     alpha_values: List[float] | None = None
+    layer_profiles: List[SmartCacherLayerProfile] | None = None
     # Cache for select_static_positions: (budget_tokens, seq_len) -> tensor
     _static_pos_cache: Dict[Tuple[int, int], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
 
@@ -200,14 +215,21 @@ class SmartCacherRequestState:
             num_layers=config.num_layers,
             budget_quant_steps=config.budget_quant_steps,
             qk_cosine_sums=[0.0 for _ in range(config.num_layers)],
+            qk_cosine_sq_sums=[0.0 for _ in range(config.num_layers)],
             token_counts=[0 for _ in range(config.num_layers)],
         )
 
-    def merge_trace(self, trace: Dict[int, Tuple[float, int]] | None) -> None:
+    def merge_trace(self, trace: Dict[int, SmartCacherTraceStat] | None) -> None:
         if not self.enabled or self.status != "profiling" or not trace:
             return
-        for layer_id, (score_sum, token_count) in trace.items():
+        for layer_id, stats in trace.items():
+            if len(stats) == 2:
+                score_sum, token_count = stats
+                score_sq_sum = 0.0
+            else:
+                score_sum, score_sq_sum, token_count = stats
             self.qk_cosine_sums[layer_id] += score_sum
+            self.qk_cosine_sq_sums[layer_id] += score_sq_sum
             self.token_counts[layer_id] += token_count
 
     def finalize(self) -> None:
@@ -218,31 +240,20 @@ class SmartCacherRequestState:
                 f"Unsupported smartcacher importance method: {self.importance_method}"
             )
 
-        means = [
-            (self.qk_cosine_sums[i] / self.token_counts[i]) if self.token_counts[i] > 0 else 0.0
-            for i in range(self.num_layers)
-        ]
-        normalized = _minmax_normalize(means)
-        retention_pref = [1.0 - value for value in normalized]
-        if self.importance_smoothing > 0:
-            retention = [
-                (1.0 - self.importance_smoothing) * value + self.importance_smoothing * 0.5
-                for value in retention_pref
-            ]
-        else:
-            retention = retention_pref
-        raw_ratios = [
-            self.min_budget_ratio + value * (self.max_budget_ratio - self.min_budget_ratio)
-            for value in retention
-        ]
-        projected = _project_mean_with_bounds(
-            raw_ratios,
+        profiles = _build_layer_profiles(
+            self.qk_cosine_sums,
+            self.qk_cosine_sq_sums,
+            self.token_counts,
+            self.importance_smoothing,
+        )
+        projected = _plan_budget_ratios(
+            profiles,
             target_mean=self.budget_ratio,
             lower=self.min_budget_ratio,
             upper=self.max_budget_ratio,
         )
         min_window = _resolve_min_budget(self.prompt_len, self.sink_size, self.window_size)
-        self.layer_budget_tokens = [
+        layer_budget_tokens = [
             min(
                 self.prompt_len,
                 max(min_window, int(round(ratio * self.prompt_len))),
@@ -251,13 +262,32 @@ class SmartCacherRequestState:
         ]
         # Quantize budgets to reduce unique plan() calls in FlashInfer
         if self.budget_quant_steps > 0:
-            self.layer_budget_tokens = _quantize_budgets(
-                self.layer_budget_tokens, self.budget_quant_steps
+            layer_budget_tokens = _quantize_budgets(
+                layer_budget_tokens, self.budget_quant_steps
             )
-        self.normalized_similarity = normalized
-        self.alpha_values = [
-            self.base_alpha + value * self.alpha_scale for value in normalized
+        finalized_profiles: List[SmartCacherLayerProfile] = []
+        for profile, budget_tokens in zip(profiles, layer_budget_tokens):
+            budget_ratio = budget_tokens / self.prompt_len if self.prompt_len > 0 else 0.0
+            alpha = self.base_alpha + profile.importance_score * self.alpha_scale
+            finalized_profiles.append(
+                SmartCacherLayerProfile(
+                    layer_id=profile.layer_id,
+                    mean_qk_cosine=profile.mean_qk_cosine,
+                    qk_std=profile.qk_std,
+                    normalized_similarity=profile.normalized_similarity,
+                    normalized_variance=profile.normalized_variance,
+                    importance_score=profile.importance_score,
+                    budget_ratio=budget_ratio,
+                    budget_tokens=budget_tokens,
+                    alpha=alpha,
+                )
+            )
+        self.layer_profiles = finalized_profiles
+        self.layer_budget_tokens = [profile.budget_tokens for profile in finalized_profiles]
+        self.normalized_similarity = [
+            profile.normalized_similarity for profile in finalized_profiles
         ]
+        self.alpha_values = [profile.alpha for profile in finalized_profiles]
         self.status = "ready"
 
     def select_static_positions(self, layer_id: int, seq_len: int, device: torch.device) -> torch.Tensor:
@@ -304,21 +334,22 @@ class SmartCacherRequestState:
         return self.layer_budget_tokens[layer_id]
 
     def get_budget_summary(self) -> List[Dict]:
-        """Return per-layer budget allocation summary.
-
-        Returns a list of dicts, one per layer, with keys:
-            layer_idx, budget_tokens, total_tokens, ratio
-        """
-        if not self.enabled or self.layer_budget_tokens is None:
+        """Return per-layer importance and budget allocation summary."""
+        if not self.enabled or self.layer_profiles is None:
             return []
         result = []
-        for i, budget in enumerate(self.layer_budget_tokens):
-            ratio = budget / self.prompt_len if self.prompt_len > 0 else 0.0
+        for profile in self.layer_profiles:
             result.append({
-                "layer_idx": i,
-                "budget_tokens": budget,
+                "layer_idx": profile.layer_id,
+                "budget_tokens": profile.budget_tokens,
                 "total_tokens": self.prompt_len,
-                "ratio": round(ratio, 4),
+                "ratio": round(profile.budget_ratio, 4),
+                "mean_qk_cosine": round(profile.mean_qk_cosine, 6),
+                "qk_std": round(profile.qk_std, 6),
+                "normalized_similarity": round(profile.normalized_similarity, 6),
+                "normalized_variance": round(profile.normalized_variance, 6),
+                "importance_score": round(profile.importance_score, 6),
+                "alpha": round(profile.alpha, 6),
             })
         return result
 
@@ -352,14 +383,46 @@ def collect_qk_cosine(
                 dim=-1,
             )
             req_trace = trace.setdefault(req.uid, {})
-            prev_sum, prev_count = req_trace.get(layer_id, (0.0, 0))
+            prev_sum, prev_sq_sum, prev_count = req_trace.get(layer_id, (0.0, 0.0, 0))
             req_trace[layer_id] = (
                 prev_sum + float(cosine.sum().item()),
+                prev_sq_sum + float(cosine.square().sum().item()),
                 prev_count + int(cosine.numel()),
             )
         offset = next_offset
 
     batch.smartcacher_trace = trace
+
+
+def has_smartcacher_profiling_reqs(batch: Batch) -> bool:
+    cached = getattr(batch, "_has_smartcacher_profiling_reqs", None)
+    if cached is not None:
+        return cached
+    cached = any(
+        req.smartcacher_state is not None
+        and req.smartcacher_state.enabled
+        and req.smartcacher_state.status == "profiling"
+        for req in batch.reqs
+    )
+    setattr(batch, "_has_smartcacher_profiling_reqs", cached)
+    return cached
+
+
+def has_dynamic_smartcacher_prefetch(batch: Batch) -> bool:
+    if batch.is_prefill:
+        return False
+    cached = getattr(batch, "_has_dynamic_smartcacher_prefetch", None)
+    if cached is not None:
+        return cached
+    cached = any(
+        req.smartcacher_state is not None
+        and req.smartcacher_state.enabled
+        and req.smartcacher_state.status == "ready"
+        and req.smartcacher_state.prefetch_enable
+        for req in batch.padded_reqs
+    )
+    setattr(batch, "_has_dynamic_smartcacher_prefetch", cached)
+    return cached
 
 
 def prepare_smartcacher_layer(batch: Batch, layer_id: int) -> None:
@@ -466,9 +529,7 @@ def select_always_keep_positions(
     device: torch.device,
 ) -> torch.Tensor:
     return select_static_positions(
-        budget_tokens=max(seq_len, sink_size + window_size)
-        if seq_len <= sink_size + window_size
-        else sink_size + window_size,
+        budget_tokens=min(seq_len, sink_size + window_size),
         seq_len=seq_len,
         sink_size=sink_size,
         window_size=window_size,
@@ -626,6 +687,70 @@ def _flatten_pair(q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch
     return q_flat[:, :min_dim], k_flat[:, :min_dim]
 
 
+def _build_layer_profiles(
+    qk_cosine_sums: Sequence[float],
+    qk_cosine_sq_sums: Sequence[float],
+    token_counts: Sequence[int],
+    importance_smoothing: float,
+) -> List[SmartCacherLayerProfile]:
+    means: List[float] = []
+    stds: List[float] = []
+    for idx, count in enumerate(token_counts):
+        if count <= 0:
+            means.append(0.0)
+            stds.append(0.0)
+            continue
+        mean = qk_cosine_sums[idx] / count
+        sq_mean = qk_cosine_sq_sums[idx] / count
+        variance = max(sq_mean - mean * mean, 0.0)
+        means.append(mean)
+        stds.append(sqrt(variance))
+
+    normalized_similarity = _minmax_normalize(means)
+    normalized_variance = _minmax_normalize(stds)
+    profiles: List[SmartCacherLayerProfile] = []
+    for layer_id in range(len(means)):
+        retention_preference = 1.0 - normalized_similarity[layer_id]
+        if importance_smoothing > 0:
+            importance_score = (
+                (1.0 - importance_smoothing) * retention_preference
+                + importance_smoothing * 0.5
+            )
+        else:
+            importance_score = retention_preference
+        profiles.append(
+            SmartCacherLayerProfile(
+                layer_id=layer_id,
+                mean_qk_cosine=means[layer_id],
+                qk_std=stds[layer_id],
+                normalized_similarity=normalized_similarity[layer_id],
+                normalized_variance=normalized_variance[layer_id],
+                importance_score=importance_score,
+            )
+        )
+    return profiles
+
+
+def _plan_budget_ratios(
+    profiles: Sequence[SmartCacherLayerProfile],
+    target_mean: float,
+    lower: float,
+    upper: float,
+) -> List[float]:
+    if len(profiles) == 0:
+        return []
+    raw_ratios = [
+        lower + profile.importance_score * (upper - lower)
+        for profile in profiles
+    ]
+    return _project_mean_with_bounds(
+        raw_ratios,
+        target_mean=target_mean,
+        lower=lower,
+        upper=upper,
+    )
+
+
 def _minmax_normalize(values: Sequence[float], eps: float = 1e-6) -> List[float]:
     if len(values) == 0:
         return []
@@ -646,6 +771,9 @@ def _project_mean_with_bounds(
     if len(values) == 0:
         return []
     target_mean = min(max(target_mean, lower), upper)
+    base_mean = sum(values) / len(values)
+    if abs(base_mean - target_mean) <= 1e-9 and all(lower <= value <= upper for value in values):
+        return list(values)
     low = lower - max(values)
     high = upper - min(values)
     projected = list(values)
@@ -653,6 +781,8 @@ def _project_mean_with_bounds(
         mid = (low + high) / 2.0
         projected = [min(max(value + mid, lower), upper) for value in values]
         current_mean = sum(projected) / len(projected)
+        if abs(current_mean - target_mean) <= 1e-9:
+            break
         if current_mean < target_mean:
             low = mid
         else:
@@ -665,7 +795,7 @@ def _resolve_min_budget(prompt_len: int, sink_size: int, window_size: int) -> in
         return 0
     if prompt_len <= sink_size:
         return prompt_len
-    return min(prompt_len, max(sink_size + 1, sink_size + window_size))
+    return min(prompt_len, sink_size + max(1, window_size))
 
 
 def _quantize_budgets(budgets: List[int], num_steps: int) -> List[int]:

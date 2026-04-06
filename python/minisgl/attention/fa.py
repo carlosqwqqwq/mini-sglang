@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 from minisgl.core import Batch, get_global_ctx
-from minisgl.squeeze import build_layer_visible_positions
+from minisgl.smartcacher import has_dynamic_smartcacher_prefetch
+from minisgl.squeeze import build_layer_visible_positions, has_layer_visibility_overrides
 from minisgl.utils import is_sm100_supported
 
 from .base import BaseAttnBackend, BaseAttnMetadata
@@ -30,20 +31,34 @@ class FAMetadata(BaseAttnMetadata):
 
     page_table: torch.Tensor
     layer_views: dict[int, "FAMetadata"] = field(default_factory=dict, init=False, repr=False)
-    _layer_view_cache_key: tuple | None = field(default=None, init=False, repr=False)
+    _view_by_key: dict[tuple, "FAMetadata"] = field(default_factory=dict, init=False, repr=False)
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
 
+    @staticmethod
+    def _positions_fingerprint(pos: torch.Tensor) -> bytes:
+        if len(pos) == 0:
+            return b""
+        return pos.detach().to(dtype=torch.int32, device="cpu").contiguous().numpy().tobytes()
+
     def _compute_layer_view_key(self, positions: List[torch.Tensor], batch: Batch) -> tuple:
-        """Compute a hashable key from the positions to detect identical layer views."""
+        if not has_dynamic_smartcacher_prefetch(batch):
+            return tuple(
+                (req.table_idx, len(pos), req.device_len)
+                for req, pos in zip(batch.padded_reqs, positions)
+            )
         return tuple(
-            (req.table_idx, len(pos), req.device_len)
+            (
+                req.table_idx,
+                req.device_len,
+                self._positions_fingerprint(pos),
+            )
             for req, pos in zip(batch.padded_reqs, positions)
         )
 
     def get_layer_view(self, layer_id: int, batch: Batch, backend: FlashAttentionBackend | None = None) -> "FAMetadata":
-        if batch.is_prefill or self.max_seqlen_q != 1:
+        if batch.is_prefill or self.max_seqlen_q != 1 or not has_layer_visibility_overrides(batch):
             return self
         if layer_id in self.layer_views:
             return self.layer_views[layer_id]
@@ -54,15 +69,12 @@ class FAMetadata(BaseAttnMetadata):
         if all(len(pos) == req.device_len for req, pos in zip(batch.padded_reqs, positions)):
             return self
 
-        # Check if positions are identical to a previously computed layer view
+        # Check if positions match a previously computed layer view (multi-key cache)
         view_key = self._compute_layer_view_key(positions, batch)
-        if view_key == self._layer_view_cache_key:
-            # All positions match the last cached view -- skip tensor construction
-            # Find any existing layer view to reuse
-            if self.layer_views:
-                any_view = next(iter(self.layer_views.values()))
-                self.layer_views[layer_id] = any_view
-                return any_view
+        cached_view = self._view_by_key.get(view_key)
+        if cached_view is not None:
+            self.layer_views[layer_id] = cached_view
+            return cached_view
 
         seq_lens = [len(pos) for pos in positions]
         max_len = max(seq_lens, default=0)
@@ -118,7 +130,7 @@ class FAMetadata(BaseAttnMetadata):
             page_table=page_table,
         )
         self.layer_views[layer_id] = metadata
-        self._layer_view_cache_key = view_key
+        self._view_by_key[view_key] = metadata
         return metadata
 
 
