@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 from minisgl.core import Batch, get_global_ctx
-from minisgl.squeeze import build_layer_visible_positions
+from minisgl.squeeze import build_layer_visible_positions, has_layer_visibility_overrides
 
 from .base import BaseAttnBackend, BaseAttnMetadata
 from .utils import BaseCaptureData
@@ -42,7 +42,7 @@ class TRTLLMMetadata(BaseAttnMetadata):
         )
 
     def get_layer_view(self, layer_id: int, batch: Batch, backend: TensorRTLLMBackend | None = None) -> "TRTLLMMetadata":
-        if batch.is_prefill or self.max_seqlen_q != 1:
+        if batch.is_prefill or self.max_seqlen_q != 1 or not has_layer_visibility_overrides(batch):
             return self
         if layer_id in self.layer_views:
             return self.layer_views[layer_id]

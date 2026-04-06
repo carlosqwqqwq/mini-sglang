@@ -56,7 +56,7 @@ class EngineConfig:
     smartcacher_skewing_matrix_path: str | None = None
     smartcacher_partial_weight_ratio: float = 0.2
     smartcacher_prefetch_missing_artifacts: Literal["error", "disable"] = "error"
-    smartcacher_budget_quant_steps: int = 0
+    smartcacher_budget_quant_steps: int = 4
     benchmark_mode: bool = False
 
     @cached_property

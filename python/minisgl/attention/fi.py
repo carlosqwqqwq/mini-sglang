@@ -9,7 +9,8 @@ import torch
 from minisgl.core import Batch, get_global_ctx
 from minisgl.distributed import get_tp_info
 from minisgl.env import ENV
-from minisgl.squeeze import build_layer_visible_positions
+from minisgl.smartcacher import has_dynamic_smartcacher_prefetch
+from minisgl.squeeze import build_layer_visible_positions, has_layer_visibility_overrides
 from minisgl.utils import div_even, init_logger
 
 from .base import BaseAttnBackend, BaseAttnMetadata
@@ -79,15 +80,29 @@ class FIMetadata(BaseAttnMetadata):
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
 
+    @staticmethod
+    def _positions_fingerprint(pos: torch.Tensor) -> bytes:
+        if len(pos) == 0:
+            return b""
+        return pos.detach().to(dtype=torch.int32, device="cpu").contiguous().numpy().tobytes()
+
     def _compute_layer_view_key(self, positions: list, batch: Batch) -> tuple:
-        """Compute a hashable key from the positions to detect identical layer views."""
+        if not has_dynamic_smartcacher_prefetch(batch):
+            return tuple(
+                (req.table_idx, len(pos), req.device_len)
+                for req, pos in zip(batch.padded_reqs, positions)
+            )
         return tuple(
-            (req.table_idx, len(pos), req.device_len)
+            (
+                req.table_idx,
+                req.device_len,
+                self._positions_fingerprint(pos),
+            )
             for req, pos in zip(batch.padded_reqs, positions)
         )
 
     def get_layer_view(self, layer_id: int, batch: Batch, backend: FlashInferBackend | None = None) -> "FIMetadata":
-        if batch.is_prefill:
+        if batch.is_prefill or not has_layer_visibility_overrides(batch):
             return self
         if layer_id in self.layer_views:
             return self.layer_views[layer_id]

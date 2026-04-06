@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING, Tuple
 import torch
 from minisgl.core import get_global_ctx
 from minisgl.layers import BaseOP, OPList, ParallelLMHead, RMSNormFused, VocabParallelEmbedding
-from minisgl.smartcacher import SmartCacherRuntimeConfig
-from minisgl.squeeze import collect_hidden_cosine
+from minisgl.squeeze import collect_hidden_cosine, has_squeeze_profiling_reqs
 from minisgl.utils import nvtx_annotate
 
 from .base import BaseLLMModel
@@ -63,15 +62,23 @@ class LlamaModel(BaseOP):
         x = self.embed_tokens.forward(input_ids)
         residual: torch.Tensor | None = None
         batch = get_global_ctx().batch
-        smartcacher_runtime = batch.smartcacher_runtime or SmartCacherRuntimeConfig()
+        smartcacher_runtime = batch.smartcacher_runtime
+        prefetch_enabled = (
+            batch.is_decode
+            and smartcacher_runtime is not None
+            and smartcacher_runtime.enable
+            and smartcacher_runtime.effective_prefetch_enable
+        )
+        collect_squeeze_trace = batch.is_prefill and has_squeeze_profiling_reqs(batch)
         history: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers.op_list):
-            if batch.is_decode and smartcacher_runtime.enable and smartcacher_runtime.effective_prefetch_enable:
+            if prefetch_enabled and smartcacher_runtime is not None:
                 batch.smartcacher_hidden_history = history[: smartcacher_runtime.history_layers]
             x_before = x
             x, residual = layer.forward(x, residual)
-            collect_hidden_cosine(batch, layer_id, x_before, x)
-            if batch.is_decode and smartcacher_runtime.enable and smartcacher_runtime.effective_prefetch_enable:
+            if collect_squeeze_trace:
+                collect_hidden_cosine(batch, layer_id, x_before, x)
+            if prefetch_enabled and smartcacher_runtime is not None:
                 history.insert(0, x.detach())
                 if len(history) > smartcacher_runtime.history_layers:
                     history.pop()

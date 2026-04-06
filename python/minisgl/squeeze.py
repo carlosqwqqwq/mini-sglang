@@ -186,6 +186,43 @@ def collect_hidden_cosine(batch: Batch, layer_id: int, x_before: torch.Tensor, x
     batch.squeeze_trace = trace
 
 
+def has_squeeze_profiling_reqs(batch: Batch) -> bool:
+    cached = getattr(batch, "_has_squeeze_profiling_reqs", None)
+    if cached is not None:
+        return cached
+    cached = any(
+        req.squeeze_state is not None
+        and req.squeeze_state.enabled
+        and req.squeeze_state.status == "profiling"
+        for req in batch.reqs
+    )
+    setattr(batch, "_has_squeeze_profiling_reqs", cached)
+    return cached
+
+
+def has_layer_visibility_overrides(batch: Batch) -> bool:
+    if batch.is_prefill:
+        return False
+    cached = getattr(batch, "_has_layer_visibility_overrides", None)
+    if cached is not None:
+        return cached
+    cached = any(
+        (
+            req.squeeze_state is not None
+            and req.squeeze_state.enabled
+            and req.squeeze_state.status == "ready"
+        )
+        or (
+            req.smartcacher_state is not None
+            and req.smartcacher_state.enabled
+            and req.smartcacher_state.status == "ready"
+        )
+        for req in batch.padded_reqs
+    )
+    setattr(batch, "_has_layer_visibility_overrides", cached)
+    return cached
+
+
 def select_sliding_window_positions(window_tokens: int, seq_len: int, device: torch.device) -> torch.Tensor:
     actual_window = min(max(window_tokens, 1), seq_len)
     start = max(seq_len - actual_window, 0)

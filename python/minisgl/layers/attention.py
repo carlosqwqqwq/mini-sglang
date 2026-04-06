@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING
 import torch
 from minisgl.core import get_global_ctx
 from minisgl.distributed import get_tp_info
-from minisgl.smartcacher import collect_qk_cosine, prepare_smartcacher_layer
+from minisgl.smartcacher import (
+    collect_qk_cosine,
+    has_smartcacher_profiling_reqs,
+    prepare_smartcacher_layer,
+)
 from minisgl.utils import div_even
 
 from .base import StateLessOP
@@ -54,8 +58,10 @@ class AttentionLayer(StateLessOP):
             self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
         _sc_runtime = ctx.batch.smartcacher_runtime
         if _sc_runtime is not None and _sc_runtime.enable:
-            collect_qk_cosine(ctx.batch, self.layer_id, q, k)
-            prepare_smartcacher_layer(ctx.batch, self.layer_id)
+            if ctx.batch.is_prefill and has_smartcacher_profiling_reqs(ctx.batch):
+                collect_qk_cosine(ctx.batch, self.layer_id, q, k)
+            elif ctx.batch.is_decode and _sc_runtime.effective_prefetch_enable:
+                prepare_smartcacher_layer(ctx.batch, self.layer_id)
         q, k = self.rotary.forward(ctx.batch.positions, q, k)
         q = q.view(-1, self.num_qo_heads, self.head_dim)
         o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)

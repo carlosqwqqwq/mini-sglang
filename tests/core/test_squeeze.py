@@ -2,19 +2,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import minisgl.core as core
 import pytest
 import torch
-
-import minisgl.core as core
 from minisgl.attention.fa import FAMetadata
 from minisgl.attention.fi import FIMetadata
 from minisgl.attention.trtllm import TRTLLMMetadata
 from minisgl.core import Batch, Req, SamplingParams
-from minisgl.distributed import set_tp_info
-from minisgl.distributed import DistributedInfo
+from minisgl.distributed import DistributedInfo, set_tp_info
 from minisgl.engine.config import EngineConfig
 from minisgl.engine.engine import _adjust_config
-from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import ChunkedReq, PrefillAdder
 from minisgl.scheduler.table import TableManager
 from minisgl.scheduler.utils import PendingReq

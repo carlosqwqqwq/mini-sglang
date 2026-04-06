@@ -220,27 +220,27 @@ class FrontendMetrics:
 
     def __init__(self, metrics_file: str | None = None) -> None:
         self._total_requests: int = 0
-        self._total_tokens: int = 0
+        self._total_chunks: int = 0
         self._total_time_s: float = 0.0
         self._ttft_samples: List[float] = []
-        self._tps_samples: List[float] = []
+        self._chunk_rate_samples: List[float] = []
         self._lock = threading.Lock()
         self._metrics_file = metrics_file or _METRICS_FILE
 
     def on_request_complete(
         self,
         ttft_s: float | None,
-        output_tokens: int,
+        output_chunks: int,
         total_time_s: float,
     ) -> None:
         with self._lock:
             self._total_requests += 1
-            self._total_tokens += output_tokens
+            self._total_chunks += output_chunks
             self._total_time_s += total_time_s
             if ttft_s is not None and ttft_s > 0:
                 self._ttft_samples.append(ttft_s)
-            if total_time_s > 0 and output_tokens > 0:
-                self._tps_samples.append(output_tokens / total_time_s)
+            if total_time_s > 0 and output_chunks > 0:
+                self._chunk_rate_samples.append(output_chunks / total_time_s)
 
     def get_metrics_snapshot(self) -> Dict[str, Any]:
         """Build a JSON-serialisable metrics snapshot.
@@ -256,7 +256,7 @@ class FrontendMetrics:
 
         with self._lock:
             snapshot["frontend_total_requests"] = self._total_requests
-            snapshot["frontend_total_tokens"] = self._total_tokens
+            snapshot["frontend_total_chunks"] = self._total_chunks
 
             if self._ttft_samples:
                 recent = self._ttft_samples[-200:]
@@ -264,13 +264,13 @@ class FrontendMetrics:
             else:
                 snapshot["avg_ttft_s"] = 0.0
 
-            if self._tps_samples:
-                recent = self._tps_samples[-200:]
-                snapshot["frontend_avg_tokens_per_second"] = round(
+            if self._chunk_rate_samples:
+                recent = self._chunk_rate_samples[-200:]
+                snapshot["frontend_avg_chunks_per_second"] = round(
                     sum(recent) / len(recent), 2
                 )
             else:
-                snapshot["frontend_avg_tokens_per_second"] = 0.0
+                snapshot["frontend_avg_chunks_per_second"] = 0.0
 
         return snapshot
 

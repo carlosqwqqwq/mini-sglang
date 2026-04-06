@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 from minisgl.core import Batch, Req
 from minisgl.smartcacher import SmartCacherRequestState, SmartCacherRuntimeConfig
-from minisgl.squeeze import SqueezeRuntimeConfig, SqueezeRequestState
+from minisgl.squeeze import SqueezeRequestState, SqueezeRuntimeConfig
 from minisgl.utils import init_logger
 
 from .utils import PendingReq
@@ -127,9 +127,15 @@ class PrefillManager:
     pending_list: List[PendingReq] = field(default_factory=list)
 
     def add_one_req(self, req: UserMsg) -> None:
-        squeeze_state = SqueezeRequestState.create(self.squeeze_config, len(req.input_ids))
-        smartcacher_state = SmartCacherRequestState.create(
-            self.smartcacher_config, len(req.input_ids)
+        squeeze_state = (
+            SqueezeRequestState.create(self.squeeze_config, len(req.input_ids))
+            if self.squeeze_config.enable
+            else None
+        )
+        smartcacher_state = (
+            SmartCacherRequestState.create(self.smartcacher_config, len(req.input_ids))
+            if self.smartcacher_config.enable
+            else None
         )
         self.pending_list.append(
             PendingReq(
