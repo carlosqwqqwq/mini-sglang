@@ -43,6 +43,7 @@ class EngineConfig:
     smartcacher_max_budget_ratio: float = 1.0
     smartcacher_window_size: int = 32
     smartcacher_sink_size: int = 4
+    smartcacher_static_block_size: int = 32
     smartcacher_importance_method: Literal["qk_cosine"] = "qk_cosine"
     smartcacher_importance_smoothing: float = 0.0
     smartcacher_prefetch_enable: bool = False

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from minisgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from minisgl.moe import BaseMoeBackend
     from minisgl.smartcacher import (
+        SmartCacherBlockTraceMap,
         SmartCacherRequestState,
         SmartCacherRuntimeConfig,
         SmartCacherTraceMap,
@@ -89,6 +90,7 @@ class Batch:
     attn_metadata: BaseAttnMetadata = field(init=False)
     squeeze_trace: TraceMap | None = None
     smartcacher_trace: SmartCacherTraceMap | None = None
+    smartcacher_block_trace: SmartCacherBlockTraceMap | None = None
     smartcacher_runtime: SmartCacherRuntimeConfig | None = None
     smartcacher_hidden_history: List[torch.Tensor] = field(default_factory=list)
     smartcacher_layer_positions: dict[int, List[torch.Tensor]] = field(default_factory=dict)

@@ -311,6 +311,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--smartcacher-static-block-size",
+        type=int,
+        default=ServerArgs.smartcacher_static_block_size,
+        help="Logical block size used by SmartCacher static middle-block selection.",
+    )
+
+    parser.add_argument(
         "--smartcacher-importance-method",
         type=str,
         default=ServerArgs.smartcacher_importance_method,

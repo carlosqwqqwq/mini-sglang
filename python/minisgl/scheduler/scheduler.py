@@ -84,6 +84,7 @@ class Scheduler(SchedulerIOMixin):
             budget_quant_steps=config.smartcacher_budget_quant_steps,
             window_size=config.smartcacher_window_size,
             sink_size=config.smartcacher_sink_size,
+            static_block_size=config.smartcacher_static_block_size,
             importance_method=config.smartcacher_importance_method,
             importance_smoothing=config.smartcacher_importance_smoothing,
             prefetch_enable=config.smartcacher_prefetch_enable,
@@ -327,6 +328,7 @@ class Scheduler(SchedulerIOMixin):
             return
         trace = batch.squeeze_trace or {}
         smartcacher_trace = batch.smartcacher_trace or {}
+        smartcacher_block_trace = batch.smartcacher_block_trace or {}
         for req in batch.reqs:
             state = req.squeeze_state
             if state is None:
@@ -338,7 +340,10 @@ class Scheduler(SchedulerIOMixin):
             smart_state = req.smartcacher_state
             if smart_state is None:
                 continue
-            smart_state.merge_trace(smartcacher_trace.get(req.uid))
+            smart_state.merge_trace(
+                smartcacher_trace.get(req.uid),
+                smartcacher_block_trace.get(req.uid),
+            )
             if not isinstance(req, ChunkedReq):
                 smart_state.finalize()
 
