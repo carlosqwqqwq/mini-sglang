@@ -14,8 +14,18 @@ if TYPE_CHECKING:
 
 
 def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
+    import signal
     import torch
     from minisgl.scheduler import Scheduler
+
+    # Ensure SIGTERM also triggers graceful shutdown (same as KeyboardInterrupt),
+    # so that CUDA contexts and GPU memory are properly released.
+    _stop_event = None
+
+    def _sigterm_handler(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _sigterm_handler)
 
     with torch.inference_mode():
         scheduler = Scheduler(args)
@@ -29,7 +39,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
 
         try:
             scheduler.run_forever()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             logger = init_logger(__name__)
             if args.tp_info.is_primary():
                 print()  # for a clean newline after ^C

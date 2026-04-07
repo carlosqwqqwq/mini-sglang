@@ -56,9 +56,25 @@ class ModelConfig:
         norm_topk_prob = getattr(config, "norm_topk_prob", False)
         architectures = getattr(config, "architectures", ["LlamaForCausalLM"])
 
-        # Llama/Qwen: rope_theta is a direct attr; Mistral: it's inside rope_scaling dict
+        # Activation: Llama/Qwen use hidden_act; OPT uses activation_function
+        hidden_act = getattr(config, "hidden_act", None) or getattr(
+            config, "activation_function", "relu"
+        )
+
+        # Normalization epsilon: RMSNorm models use rms_norm_eps;
+        # LayerNorm models (OPT) use layer_norm_epsilon or layer_norm_eps
+        rms_norm_eps = getattr(config, "rms_norm_eps", None) or getattr(
+            config, "layer_norm_epsilon", getattr(config, "layer_norm_eps", 1e-5)
+        )
+
+        # RoPE: some models (e.g. OPT) do not use RoPE at all
         rope_scaling = getattr(config, "rope_scaling", None)
-        rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
+        rope_theta = getattr(config, "rope_theta", None) or (
+            rope_scaling.get("rope_theta") if rope_scaling else None
+        ) or 10000.0
+
+        # Intermediate size: most models provide it directly
+        intermediate_size = getattr(config, "intermediate_size", 4 * config.hidden_size)
 
         return cls(
             num_layers=config.num_hidden_layers,
@@ -67,9 +83,9 @@ class ModelConfig:
             head_dim=head_dim,
             hidden_size=config.hidden_size,
             vocab_size=config.vocab_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
-            rms_norm_eps=config.rms_norm_eps,
+            intermediate_size=intermediate_size,
+            hidden_act=hidden_act,
+            rms_norm_eps=rms_norm_eps,
             tie_word_embeddings=tie_word_embeddings,
             rotary_config=RotaryConfig(
                 head_dim=head_dim,

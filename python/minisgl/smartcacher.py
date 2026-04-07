@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
@@ -252,6 +253,12 @@ class SmartCacherRequestState:
             lower=self.min_budget_ratio,
             upper=self.max_budget_ratio,
         )
+        # Guard against NaN/Inf ratios (can arise from attention kernel
+        # returning invalid similarity scores on edge-case inputs).
+        projected = [
+            self.budget_ratio if not math.isfinite(r) else r
+            for r in projected
+        ]
         min_window = _resolve_min_budget(self.prompt_len, self.sink_size, self.window_size)
         layer_budget_tokens = [
             min(
@@ -702,6 +709,11 @@ def _build_layer_profiles(
             continue
         mean = qk_cosine_sums[idx] / count
         sq_mean = qk_cosine_sq_sums[idx] / count
+        # Guard against NaN from attention kernel edge cases
+        if math.isnan(mean) or math.isnan(sq_mean):
+            means.append(0.0)
+            stds.append(0.0)
+            continue
         variance = max(sq_mean - mean * mean, 0.0)
         means.append(mean)
         stds.append(sqrt(variance))
@@ -756,9 +768,10 @@ def _minmax_normalize(values: Sequence[float], eps: float = 1e-6) -> List[float]
         return []
     min_value = min(values)
     max_value = max(values)
-    if max_value - min_value < eps:
+    diff = max_value - min_value
+    if not math.isfinite(diff) or diff < eps:
         return [0.5 for _ in values]
-    return [(value - min_value) / (max_value - min_value) for value in values]
+    return [(value - min_value) / diff for value in values]
 
 
 def _project_mean_with_bounds(

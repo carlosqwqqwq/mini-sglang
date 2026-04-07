@@ -30,9 +30,9 @@ class GatedMLP(BaseOP):
             has_bias=False,
         )
 
-        FN_MAP = {"silu": silu_and_mul, "gelu": gelu_and_mul}
+        FN_MAP = {"silu": silu_and_mul, "gelu": gelu_and_mul, "relu": None}
         act_fn = FN_MAP.get(config.hidden_act, None)
-        if act_fn is None:
+        if config.hidden_act not in FN_MAP:
             raise ValueError(f"Unsupported activation function: {config.hidden_act}")
         self.act_fn = act_fn
         self.down_proj = LinearRowParallel(

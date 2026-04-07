@@ -10,8 +10,8 @@ from minisgl.distributed import get_tp_info
 from minisgl.utils import cached_load_hf_config, div_ceil, download_hf_weight
 from tqdm import tqdm
 
-_SPLIT_DIM_0 = [".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj"]
-_SPLIT_DIM_1 = [".o_proj", ".down_proj"]
+_SPLIT_DIM_0 = [".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj", ".fc1"]
+_SPLIT_DIM_1 = [".o_proj", ".down_proj", ".fc2", ".out_proj"]
 
 # Merge groups: individual projections -> fused projection
 _MERGE_GROUPS = {
@@ -34,6 +34,9 @@ _EXPERT_PATTERN = re.compile(r"^(?P<prefix>.+\.experts)\.(?P<idx>\d+)\.(?P<name>
 def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: int):
     """Extract rank r's shard from a single tensor. Returns a contiguous copy."""
     if any(key.count(sub) for sub in _SPLIT_DIM_0):
+        # 1D bias vectors: shard along dim 0
+        if value.dim() == 1:
+            return value.chunk(n, dim=0)[r].clone()
         is_kv_proj = any(key.count(sub) for sub in (".k_proj", ".v_proj"))
         if is_kv_proj and num_kv_heads is not None and num_kv_heads < n:
             head_dim = value.shape[0] // num_kv_heads
@@ -41,6 +44,9 @@ def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: i
             return value[head_idx * head_dim : (head_idx + 1) * head_dim].clone()
         return value.chunk(n, dim=0)[r].clone()
     elif any(key.count(sub) for sub in _SPLIT_DIM_1):
+        # 1D bias vectors: not sharded for row-parallel layers
+        if value.dim() == 1:
+            return value
         return value.chunk(n, dim=1)[r].clone()
     elif key.count("lm_head") or key.count("embed_tokens"):
         num_embeddings = value.shape[0]
@@ -83,42 +89,67 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, to
     files = [f for f in files if not f.endswith("consolidated.safetensors")] or files
     tp_info = get_tp_info()
 
+    # Detect OPT-style weight names (model.decoder.* prefix) for remapping
+    _is_opt = "OPTForCausalLM" in config.architectures
+
+    # Fallback to .bin files if no safetensors (e.g. facebook/opt models)
+    _use_bin = False
+    if not files:
+        files = sorted(glob.glob(f"{model_folder}/*.bin"))
+        _use_bin = bool(files)
+
+    def _iter_weights():
+        """Iterate (name, tensor) pairs from checkpoint files."""
+        if _use_bin:
+            for file in tqdm(files, desc="Loading weights (bin)", disable=not tp_info.is_primary()):
+                shard = torch.load(file, map_location="cpu", weights_only=True)
+                for name, raw in shard.items():
+                    yield name, raw.to(device)
+                del shard
+        else:
+            for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
+                with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+                    for name in f.keys():
+                        yield name, f.get_tensor(name)
+
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}
     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
-    for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
-            for name in f.keys():
-                # Strip multimodal wrapper prefix, skip vision/projector weights
-                if name.startswith(("vision_tower.", "multi_modal_projector.")):
-                    continue
-                raw = f.get_tensor(name)
-                name = name.removeprefix("language_model.")
-                tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config.num_kv_heads)
-                del raw
+    for name, raw in _iter_weights():
+        # Strip multimodal wrapper prefix, skip vision/projector weights
+        if name.startswith(("vision_tower.", "multi_modal_projector.")):
+            del raw
+            continue
+        name = name.removeprefix("language_model.")
 
-                if (info := _get_merge_info(name)) is None:
-                    out = (name, tensor)
-                else:
-                    merged_key, slot, all_slots = info
-                    merge_buf.setdefault(merged_key, {})[slot] = tensor
-                    if not all(s in merge_buf[merged_key] for s in all_slots):
-                        continue
-                    parts = [merge_buf[merged_key][s] for s in all_slots]
-                    del merge_buf[merged_key]
-                    out = (merged_key, torch.cat(parts, dim=0))
+        # Remap OPT weight names: decoder.* -> model.*
+        if _is_opt and name.startswith("decoder."):
+            name = "model." + name[len("decoder."):]
+        tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config.num_kv_heads)
+        del raw
 
-                if config.is_moe and (expert_info := _get_expert_stack_info(out[0])) is not None:
-                    packed_key, expert_idx = expert_info
-                    slots = expert_buf.setdefault(packed_key, {})
-                    slots[expert_idx] = out[1]
-                    if len(slots) != config.num_experts:
-                        continue
-                    experts = [slots[idx] for idx in range(config.num_experts)]
-                    del expert_buf[packed_key]
-                    yield packed_key, torch.stack(experts, dim=0)
-                else:  # Normal dense model
-                    yield out[0], out[1]
+        if (info := _get_merge_info(name)) is None:
+            out = (name, tensor)
+        else:
+            merged_key, slot, all_slots = info
+            merge_buf.setdefault(merged_key, {})[slot] = tensor
+            if not all(s in merge_buf[merged_key] for s in all_slots):
+                continue
+            parts = [merge_buf[merged_key][s] for s in all_slots]
+            del merge_buf[merged_key]
+            out = (merged_key, torch.cat(parts, dim=0))
+
+        if config.is_moe and (expert_info := _get_expert_stack_info(out[0])) is not None:
+            packed_key, expert_idx = expert_info
+            slots = expert_buf.setdefault(packed_key, {})
+            slots[expert_idx] = out[1]
+            if len(slots) != config.num_experts:
+                continue
+            experts = [slots[idx] for idx in range(config.num_experts)]
+            del expert_buf[packed_key]
+            yield packed_key, torch.stack(experts, dim=0)
+        else:  # Normal dense model
+            yield out[0], out[1]
 
     assert not merge_buf, f"Incomplete merge groups in checkpoint: {list(merge_buf.keys())}"
     assert not expert_buf, f"Incomplete expert tensors in checkpoint: {list(expert_buf.keys())}"
